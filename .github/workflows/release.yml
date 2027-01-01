@@ -1,0 +1,14 @@
+name: Release
+
+on:
+  push:
+    branches: [main, master]
+    paths: [control, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: shalamand3r/shalamand3r.github.io/.github/workflows/release.yml@main

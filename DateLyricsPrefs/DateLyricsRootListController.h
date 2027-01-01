@@ -4,19 +4,20 @@
 #import <Preferences/PSViewController.h>
 
 @interface DateLyricsRootListController : PSListController
-- (void)reloadSettings;
 @end
 
-@interface DateLyricsExperimentalListController : PSListController
-@property (nonatomic) BOOL diagnosticsVisible;
-@property (nonatomic) BOOL resetInProgress;
-@property (nonatomic) NSUInteger cacheSizeRequest;
-- (void)updateWipeCacheSpecifier;
+@interface DateLyricsChoiceListController : PSListController
 @end
 
-@interface DateLyricsFontListController : PSListItemsController
+@interface DateLyricsFontListController : DateLyricsChoiceListController
 @end
 
-@interface DateLyricsProviderOrderController : PSListController
+@interface DateLyricsBreakStyleListController : DateLyricsChoiceListController
+@end
+
+@interface DateLyricsAdlibStyleListController : DateLyricsChoiceListController
+@end
+
+@interface DateLyricsOnlineLyricsController : PSListController
 @property (nonatomic, strong) NSMutableArray<NSString *> *providerKeys;
 @end

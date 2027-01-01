@@ -38,3 +38,6 @@ tools/perf-harness/
 tools/sim-harness/
 MAINTAINING.md
 PERFORMANCE.md
+
+# private backups
+private-backups/

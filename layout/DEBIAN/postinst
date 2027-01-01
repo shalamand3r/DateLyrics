@@ -5,15 +5,27 @@
 chmod 755 /var/jb/Library /var/jb/Library/PreferenceBundles \
     /var/jb/Library/PreferenceBundles/DateLyricsPrefs.bundle 2>/dev/null || true
 chmod 644 /var/jb/Library/MobileSubstrate/DynamicLibraries/DateLyrics.plist \
+    /var/jb/Library/MobileSubstrate/DynamicLibraries/DateLyricsScrub.plist \
     /var/jb/Library/PreferenceLoader/Preferences/DateLyricsPrefs.plist \
     /var/jb/Library/PreferenceBundles/DateLyricsPrefs.bundle/Info.plist \
     /var/jb/Library/PreferenceBundles/DateLyricsPrefs.bundle/Root.plist \
     /var/jb/Library/PreferenceBundles/DateLyricsPrefs.bundle/*.png \
     /var/jb/Library/PreferenceBundles/DateLyricsPrefs.bundle/preview.xml 2>/dev/null || true
 
+# the lock screen player keeps running through a respring. ios starts it again by itself.
+/var/jb/usr/bin/killall MediaRemoteUI 2>/dev/null || true
+
 # clear retained developer switches through mobile's preference service.
 if [ "$1" = "configure" ]; then
     /var/jb/usr/libexec/DateLyrics/DateLyricsResetDiagnostics || exit 1
 fi
+
+# logs of older versions. nothing writes or shows them any more. music kept its own.
+for library in /var/mobile/Library /var/mobile/Containers/Data/Application/*/Library; do
+    logs="$library/DateLyrics"
+    if [ -d "$logs" ] && [ ! -L "$library" ] && [ ! -L "$logs" ]; then
+        rm -f "$logs/tweak-debug.log" "$logs/tweak-debug.log.1"
+    fi
+done
 
 exit 0

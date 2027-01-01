@@ -1,2 +1,2 @@
 #pragma once
-#import "CoreLyrics/DateLyricsProviderOrder.h"
+#import "SDK/CoreLyrics/DateLyricsProviderOrder.h"

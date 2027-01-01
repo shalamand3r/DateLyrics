@@ -9,8 +9,6 @@
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>Configuration</string>
-			<key>footerText</key>
-			<string>Respring required.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -35,15 +33,140 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>Preview</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSDefaultCell</string>
+			<key>cellClass</key>
+			<string>DateLyricsPreviewCell</string>
+			<key>id</key>
+			<string>LyricPreview</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Text</string>
+			<key>footerText</key>
+			<string>Long lines scroll unless they are split. Splitting needs a song with word-by-word timing.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>id</key>
+			<string>Font</string>
+			<key>detail</key>
+			<string>DateLyricsFontListController</string>
+			<key>key</key>
+			<string>CustomFontName</string>
+			<key>label</key>
+			<string>Font</string>
+			<key>iconImageSystem</key>
+			<dict>
+				<key>name</key>
+				<string>textformat</string>
+			</dict>
+			<key>default</key>
+			<string>AvenirNext-Regular</string>
+			<key>defaults</key>
+			<string>com.shalamand3r.datelyrics</string>
+			<key>PostNotification</key>
+			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>key</key>
+			<string>SplitLongLines</string>
+			<key>label</key>
+			<string>Split Long Lines</string>
+			<key>iconImageSystem</key>
+			<dict>
+				<key>name</key>
+				<string>scissors</string>
+			</dict>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.shalamand3r.datelyrics</string>
+			<key>PostNotification</key>
+			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
+			<key>id</key>
+			<string>SplitLongLines</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Ad-Libs and Breaks</string>
+			<key>footerText</key>
+			<string>Ad-libs are the background vocals. Breaks are the parts where nobody sings.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>DateLyricsAdlibStyleListController</string>
+			<key>key</key>
+			<string>AdlibStyle</string>
+			<key>label</key>
+			<string>Ad-Libs</string>
+			<key>iconImageSystem</key>
+			<dict>
+				<key>name</key>
+				<string>music.mic</string>
+			</dict>
+			<key>default</key>
+			<integer>2</integer>
+			<key>defaults</key>
+			<string>com.shalamand3r.datelyrics</string>
+			<key>PostNotification</key>
+			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
+			<key>id</key>
+			<string>AdlibStyle</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>DateLyricsBreakStyleListController</string>
+			<key>key</key>
+			<string>BreakStyle</string>
+			<key>label</key>
+			<string>Breaks</string>
+			<key>iconImageSystem</key>
+			<dict>
+				<key>name</key>
+				<string>music.note</string>
+			</dict>
+			<key>default</key>
+			<integer>0</integer>
+			<key>defaults</key>
+			<string>com.shalamand3r.datelyrics</string>
+			<key>PostNotification</key>
+			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
+			<key>id</key>
+			<string>BreakStyle</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>Always-On Display</string>
 			<key>footerText</key>
-			<string>Show whole lyric lines on Always-On Display. When off, show the date and stop lyric updates until the display wakes. Requires a device with Always-On Display.</string>
+			<string>Uses more battery and needs a phone with Always-On Display.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
 			<string>Lyrics on Always-On Display</string>
+			<key>iconImageSystem</key>
+			<dict>
+				<key>name</key>
+				<string>moon.stars.fill</string>
+			</dict>
 			<key>key</key>
 			<string>AODEnabled</string>
 			<key>default</key>
@@ -56,373 +179,61 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Typography</string>
 			<key>footerText</key>
-			<string>Decapitalize all letters in lyrics.</string>
+			<string>Finds missing lyrics, adds word-by-word timing and supports other music apps.</string>
 		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>key</key>
-			<string>UseCustomFont</string>
-			<key>label</key>
-			<string>Custom Font</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSLinkListCell</string>
 			<key>id</key>
-			<string>CustomFontSpecifier</string>
-			<key>detail</key>
-			<string>DateLyricsFontListController</string>
-			<key>key</key>
-			<string>CustomFontName</string>
-			<key>label</key>
-			<string>Font Style</string>
-			<key>default</key>
-			<string>AvenirNext-Regular</string>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>requires</key>
-			<string>UseCustomFont</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>key</key>
-			<string>ForceLowercase</string>
-			<key>label</key>
-			<string>Force Lowercase</string>
-			<key>iconImageSystem</key>
-			<dict>
-				<key>name</key>
-				<string>textformat.size</string>
-			</dict>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Syllable Highlighting</string>
-			<key>footerText</key>
-			<string>Only affects songs with syllable/word timing data.</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>id</key>
-			<string>WordHighlightingCell</string>
-			<key>key</key>
-			<string>WordHighlighting</string>
-			<key>label</key>
-			<string>Enabled</string>
-			<key>iconImageSystem</key>
-			<dict>
-				<key>name</key>
-				<string>textformat.alt</string>
-			</dict>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>key</key>
-			<string>ProgressiveFill</string>
-			<key>label</key>
-			<string>Progressive Segment Fill</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>requires</key>
-			<string>WordHighlighting</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Line Transitions</string>
-			<key>footerText</key>
-			<string>Choose the animation for lyric line changes.</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>key</key>
-			<string>TransitionsEnabled</string>
-			<key>label</key>
-			<string>Enabled</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSegmentCell</string>
-			<key>key</key>
-			<string>TransitionStyle</string>
-			<key>label</key>
-			<string>Transition Style</string>
-			<key>default</key>
-			<integer>1</integer>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>requires</key>
-			<string>TransitionsEnabled</string>
-			<key>validTitles</key>
-			<array>
-				<string>Fade</string>
-				<string>Up</string>
-				<string>Down</string>
-				<string>Push</string>
-				<string>Pop</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>1</integer>
-				<integer>2</integer>
-				<integer>3</integer>
-				<integer>4</integer>
-			</array>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>key</key>
-			<string>TransitionDuration</string>
-			<key>label</key>
-			<string>Transition Length</string>
-			<key>min</key>
-			<real>0.1</real>
-			<key>max</key>
-			<real>0.8</real>
-			<key>default</key>
-			<real>0.33</real>
-			<key>showValue</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>requires</key>
-			<string>TransitionsEnabled</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Line Scaling</string>
-			<key>footerText</key>
-			<string>Marquee scrolls long lines in sync with the lyric duration. Split Long Lines takes priority for syllable lyrics.</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>key</key>
-			<string>SplitLongLines</string>
-			<key>label</key>
-			<string>Split Long Lines</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>id</key>
-			<string>SplitLongLines</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>key</key>
-			<string>MarqueeEnabled</string>
-			<key>label</key>
-			<string>Marquee Scrolling</string>
-			<key>iconImageSystem</key>
-			<dict>
-				<key>name</key>
-				<string>arrow.left.and.right.text.vertical</string>
-			</dict>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>id</key>
-			<string>MarqueeEnabled</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>key</key>
-			<string>ShowAdlibs</string>
-			<key>label</key>
-			<string>Show Adlibs</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>id</key>
-			<string>ShowAdlibs</string>
-		</dict>
-
-
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Hide Lyrics Delay</string>
-			<key>footerText</key>
-			<string>How long to keep the current lyric visible after music is paused.</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>key</key>
-			<string>PauseTimeout</string>
-			<key>label</key>
-			<string>Delay</string>
-			<key>min</key>
-			<real>0.0</real>
-			<key>max</key>
-			<real>10.0</real>
-			<key>isSegmented</key>
-			<true/>
-			<key>segmentCount</key>
-			<integer>10</integer>
-			<key>snapsToSegment</key>
-			<true/>
-			<key>default</key>
-			<real>5.0</real>
-			<key>showValue</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
+			<string>OnlineLyrics</string>
 			<key>label</key>
 			<string>Online Lyrics</string>
-			<key>footerText</key>
-			<string>Find missing lyrics, upgrade line-by-line lyrics to word-by-word timing, and support other streaming apps.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
 			<key>key</key>
 			<string>MusixmatchEnabled</string>
-			<key>label</key>
-			<string>Online Lyrics</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.shalamand3r.datelyrics</string>
+			<key>PostNotification</key>
+			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
+			<key>detail</key>
+			<string>DateLyricsOnlineLyricsController</string>
 			<key>iconImageSystem</key>
 			<dict>
 				<key>name</key>
 				<string>globe</string>
 			</dict>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>detail</key>
-			<string>DateLyricsProviderOrderController</string>
-			<key>label</key>
-			<string>Lyric Services</string>
-			<key>iconImageSystem</key>
-			<dict>
-				<key>name</key>
-				<string>line.3.horizontal</string>
-			</dict>
-		</dict>
-
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Experimental</string>
 			<key>footerText</key>
-			<string>Experimental music-app support and Always-On Display options.</string>
+			<string>Deletes all saved lyrics. They are looked up again the next time a song plays.</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
-			<string>PSLinkCell</string>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>ClearCache</string>
 			<key>label</key>
-			<string>Experimental Options</string>
-			<key>detail</key>
-			<string>DateLyricsExperimentalListController</string>
-			<key>isController</key>
+			<string>Clear Lyrics Cache</string>
+			<key>action</key>
+			<string>amlClearSavedLyrics</string>
+			<key>isDestructive</key>
 			<true/>
 			<key>iconImageSystem</key>
 			<dict>
 				<key>name</key>
-				<string>flask.fill</string>
+				<string>trash.fill</string>
 			</dict>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>Source Code</string>
 		</dict>
-
 		<dict>
 			<key>cell</key>
 			<string>PSButtonCell</string>

@@ -5,25 +5,26 @@
 @import UIKit;
 #import <dlfcn.h>
 #import <objc/runtime.h>
-#import <stdarg.h>
 #import <math.h>
 #import <float.h>
-#import <ctype.h>
 #import <notify.h>
 #import "DateLyricsStorage.h"
 #import "DateLyricsPreferences.h"
-#import <stdio.h>
 #import "DateLyricsExternalTrack.h"
 #import "DateLyricsJSON.h"
 #import "DateLyricsProviderOrder.h"
 #import "DateLyricsFetchSettings.h"
-#import "CoreLyrics/CoreLyrics.h"
-#import "CoreLyrics/LyricsText.h"
+#import "DateLyricsBreakPicture.h"
+#import "DateLyricsAdlibs.h"
+#import "DateLyricsSungLine.h"
+#import "DateLyricsScrub.h"
+#import "DateLyricsMusic.h"
+#import "SDK/CoreLyrics/CoreLyrics.h"
+#import "SDK/CoreLyrics/LyricsText.h"
 
 // native dim aod renders whole lyric lines, independent of the user's awake settings.
 static BOOL gDateLyricsAlwaysOnDisplay = NO;
 static BOOL gDateLyricsAODEnabled = YES;
-static BOOL gDateLyricsAODRefreshRetry = YES;
 static BOOL gDateLyricsAODSuppressed = NO;
 static void DateLyricsRefreshDisplayState(BOOL fallbackAwake);
 @interface SBBacklightPlatformProvider : NSObject
@@ -36,9 +37,17 @@ static void DateLyricsRefreshDisplayState(BOOL fallbackAwake);
 - (NSDate *)presentationDate;
 @end
 static __weak SBScreenSleepCoordinatorBacklightEnvironment *gDateLyricsBacklightEnvironment;
+@interface BLSAlwaysOnDateSpecifier : NSObject
+- (instancetype)initWithDate:(NSDate *)date fidelity:(NSInteger)fidelity;
+- (NSDate *)date;
+@end
+@interface CATransaction (DateLyricsPrivate)
++ (BOOL)addCommitHandler:(void (^)(void))handler forPhase:(int)phase;
+@end
 
 @interface ICURLResponse : NSObject
 @property (nonatomic, readonly) NSData *bodyData;
+@property (nonatomic, readonly) NSHTTPURLResponse *urlResponse;
 @end
 
 typedef void (^ICURLSessionCompletionHandler)(ICURLResponse *, NSError *);
@@ -68,7 +77,6 @@ typedef void (^ICURLSessionCompletionHandler)(ICURLResponse *, NSError *);
 @end
 
 
-
 @interface MSVLyricsTTMLParser : NSObject
 - (instancetype)initWithTTMLData:(NSData *)data;
 - (NSArray<MSVLyricsLine *> *)lyricLines;
@@ -77,6 +85,7 @@ typedef void (^ICURLSessionCompletionHandler)(ICURLResponse *, NSError *);
 
 @interface ICURLSession : NSObject
 - (void)enqueueDataRequest:(id)arg1 withCompletionHandler:(ICURLSessionCompletionHandler)arg2;
+- (void)cancelRequest:(id)request;
 @end
 
 @interface MRNowPlayingPlayerClient : NSObject
@@ -96,11 +105,13 @@ typedef void (^ICURLSessionCompletionHandler)(ICURLResponse *, NSError *);
 
 @interface _UIAnimatingLabel (DateLyrics)
 - (BOOL)_amlApplyCurrentLyric;
+- (BOOL)_amlApplyMainLine;
 @end
 
 @interface LyricsTask : NSObject
 @property (nonatomic, assign) NSUInteger selectionGeneration;
-@property (nonatomic, assign) CFTimeInterval startedAt;
+@property (nonatomic, strong) ICURLSession *session;
+@property (nonatomic, strong) ICMusicKitURLRequest *request;
 @property (nonatomic, assign) NSInteger iTunesStoreID;
 @property (nonatomic, assign) NSInteger lyricsAdamID;
 @property (nonatomic, assign) NSInteger retryCount;
@@ -138,6 +149,11 @@ typedef NS_ENUM(NSInteger, DateLyricsSyncTier) {
 @end
 
 extern BOOL gDateLyricsShowAdlibs;
+extern BOOL gDateLyricsBreakDots;
+extern NSInteger gDateLyricsBreakStyle;
+static const BOOL gDateLyricsWordHighlighting = YES; // always on. the code shared with corelyrics still asks
+static BOOL gDateLyricsSplitLongLines = NO;
+static BOOL gDateLyricsAdlibLines = NO; // ad-libs are not in their line, but on one of their own
 
 @interface DateLyricsTimedWord : NSObject
 @property (nonatomic, assign) NSTimeInterval begin;
@@ -154,6 +170,9 @@ extern BOOL gDateLyricsShowAdlibs;
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, strong) NSArray<DateLyricsTimedWord *> *words;
 @property (nonatomic, assign) BOOL canonicalMapped;
+@property (nonatomic, assign) BOOL isBreak; // nobody sings: a picture instead of words
+@property (nonatomic, assign) BOOL isAdlib; // an ad-lib with a line of its own
+@property (nonatomic, assign) BOOL whole; // ad-libs were already dealt with, see datelyricsaddadliblines
 // memoised adlib-filtered form of this line. see datelyricsgetfilteredline.
 @property (nonatomic, strong) DateLyricsTimedLine *amlCachedFiltered;
 @property (nonatomic, assign) BOOL amlCachedFilteredReturnsOriginal;
@@ -162,6 +181,9 @@ extern BOOL gDateLyricsShowAdlibs;
 @property (nonatomic, assign) BOOL characterRangesValid;
 // immutable after range assignment: 0 unknown, 1 safe, 2 complex, 3 unsafe ranges.
 @property (nonatomic, assign) NSUInteger amlResolverSuitability;
+@property (nonatomic, copy) NSArray<NSDictionary *> *amlSungUnits; // see datelyricssungline.h
+@property (nonatomic, strong) DateLyricsTimedLine *amlLeaving; // see datelyricslineleaving
+@property (nonatomic, assign) NSTimeInterval amlLeavingAt;
 @end
 
 @implementation LyricsTask
@@ -176,88 +198,9 @@ extern BOOL gDateLyricsShowAdlibs;
 @implementation DateLyricsTimedLine
 @end
 
-static BOOL gDateLyricsDebugLogging = NO;
-static BOOL gDateLyricsNativeTransitionProbe = NO;
-
 static NSString *GetLyricsRootPath(void);
 static BOOL DateLyricsIsSpringBoardHost(void);
 static BOOL DateLyricsIsMusicHost(void);
-static void DateLyricsWriteDebugLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
-static void DateLyricsWriteDebugLog(NSString *format, ...) {
-    va_list args;
-    va_start(args, format);
-    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
-    va_end(args);
-
-    static dispatch_queue_t queue = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        queue = dispatch_queue_create("com.shalamand3r.datelyrics.debuglog", DISPATCH_QUEUE_SERIAL);
-    });
-
-    NSString *stamped = [NSString stringWithFormat:@"[DateLyrics %@] %.3f %@", DateLyricsIsSpringBoardHost() ? @"SB" : @"Music", [NSDate timeIntervalSinceReferenceDate], message];
-
-    dispatch_async(queue, ^{
-        static NSUInteger lineCount = 0;
-        static BOOL countInitialized = NO;
-        NSString *dir = DateLyricsIsMusicHost() ? GetLyricsRootPath() : DateLyricsSharedDirectory;
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *path = [dir stringByAppendingPathComponent:@"tweak-debug.log"];
-
-        if (!countInitialized) {
-            NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-            lineCount = content ? [[content componentsSeparatedByString:@"\n"] count] : 0;
-            countInitialized = YES;
-        }
-
-        lineCount++;
-
-        // each [anim:p] etc. event is one entry now, so this is roughly 10+ minutes of
-        // playback; the prefs viewer shows the newest 5000 lines of it.
-        if (lineCount > 15000) {
-            NSString *backup = [path stringByAppendingString:@".1"];
-            [[NSFileManager defaultManager] removeItemAtPath:backup error:nil];
-            [[NSFileManager defaultManager] moveItemAtPath:path toPath:backup error:nil];
-            lineCount = 1;
-        }
-
-        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (handle) {
-            [handle seekToEndOfFile];
-            [handle writeData:[[stamped stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
-            [handle closeFile];
-        } else {
-            [[stamped stringByAppendingString:@"\n"] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        }
-    });
-}
-#define DateLyricsDebugLog(...) do { \
-    if (gDateLyricsDebugLogging) DateLyricsWriteDebugLog(__VA_ARGS__); \
-} while (0)
-
-// nsarray/nsdictionary descriptions print one element per line, which is why a few
-// seconds of playback used to fill hundreds of log lines.  these keep every event to a
-// single line so a long log window actually covers a long stretch of playback.
-static NSString *DateLyricsFormatNumbers(NSArray *numbers) {
-    if (![numbers isKindOfClass:NSArray.class]) return @"none";
-    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:numbers.count];
-    for (id n in numbers) [parts addObject:[NSString stringWithFormat:@"%.3f", [n doubleValue]]];
-    return [NSString stringWithFormat:@"[%@]", [parts componentsJoinedByString:@","]];
-}
-
-static NSString *DateLyricsFormatSegments(NSArray *segments) {
-    if (![segments isKindOfClass:NSArray.class] || segments.count == 0) return @"none";
-    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:segments.count];
-    for (NSDictionary *seg in segments) {
-        NSString *lane = [seg[@"lane"] isEqual:@"background"] ? @"bg" : @"fg";
-        [parts addObject:[NSString stringWithFormat:@"%@:%@+%@@%.3f-%.3f", lane,
-                          seg[@"loc"] ?: @"?", seg[@"len"] ?: @"?",
-                          [seg[@"begin"] doubleValue], [seg[@"end"] doubleValue]]];
-    }
-    return [parts componentsJoinedByString:@" "];
-}
-
-
 static void DateLyricsAssignCharacterRanges(DateLyricsTimedLine *line) {
     if (!line) return;
     line.amlResolverSuitability = 0;
@@ -296,7 +239,6 @@ static void DateLyricsAssignCharacterRanges(DateLyricsTimedLine *line) {
         line.characterRangesValid = YES;
     } else {
         line.characterRangesValid = NO;
-        DateLyricsDebugLog(@"[Resolver] Unsafe character ranges for line: reconstructed text mismatch");
     }
 }
 
@@ -305,13 +247,17 @@ static void DateLyricsAssignCharacterRanges(DateLyricsTimedLine *line) {
 @property (nonatomic, assign) BOOL hasWordTiming;
 @property (nonatomic, copy) NSString *source;
 @property (nonatomic, copy) NSString *revision;
+@property (nonatomic, assign) NSTimeInterval duration;
 
 @property (nonatomic, strong) NSArray<DateLyricsTimedLine *> *lines;
+@property (nonatomic, strong) NSArray<DateLyricsTimedLine *> *writtenLines; // as in the file, without breaks
+@property (nonatomic, strong) NSArray<DateLyricsTimedLine *> *smallLines; // ad-libs under a line, see datelyricsadlibs.h
+@property (nonatomic, assign) NSInteger adlibs; // the setting the lines were worked out for
 - (instancetype)initWithJSONData:(NSData *)data;
 @end
+static DateLyricsTimedLine *DateLyricsGetFilteredLine(DateLyricsTimedLine *line);
 
 static BOOL DateLyricsIsUnsynchronizedLyricsID(NSInteger lyricsAdamID);
-
 
 
 static BOOL DateLyricsSerializedLinesHaveTiming(NSArray *rawLines) {
@@ -348,6 +294,164 @@ static BOOL DateLyricsSerializedLinesHaveTiming(NSArray *rawLines) {
     return hasTiming;
 }
 
+// lines stay in the order they are shown in. a new one goes before or behind those that begin with it.
+static void DateLyricsInsertLine(NSMutableArray<DateLyricsTimedLine *> *lines, DateLyricsTimedLine *line, BOOL behind) {
+    NSUInteger at = [lines indexOfObjectPassingTest:^BOOL(DateLyricsTimedLine *other, __unused NSUInteger index, __unused BOOL *stop) {
+        DateLyricsTimedLine *shown = other.isBreak ? other : DateLyricsGetFilteredLine(other);
+        return shown && (behind ? shown.begin > line.begin : shown.begin >= line.begin);
+    }];
+    [lines insertObject:line atIndex:at == NSNotFound ? lines.count : at];
+}
+
+// a break is a line of its own with a dot for each word, so it is lit, animated and drawn on
+// always-on like any other line. hidden ad-libs do not count as singing.
+static NSArray<DateLyricsTimedLine *> *DateLyricsAddBreaks(NSArray<DateLyricsTimedLine *> *lines) {
+    NSMutableArray<DateLyricsTimedLine *> *all = [NSMutableArray arrayWithCapacity:lines.count];
+    NSMutableArray<DateLyricsTimedLine *> *sung = [NSMutableArray arrayWithCapacity:lines.count];
+    for (DateLyricsTimedLine *line in lines) {
+        if (line.isBreak) continue;
+        [all addObject:line];
+        DateLyricsTimedLine *shown = DateLyricsGetFilteredLine(line);
+        if (shown.text.length) [sung addObject:shown];
+    }
+    // without its ad-lib a line can start after the one that follows it.
+    [sung sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(DateLyricsTimedLine *x, DateLyricsTimedLine *y) {
+        return x.begin < y.begin ? NSOrderedAscending : x.begin > y.begin ? NSOrderedDescending : NSOrderedSame;
+    }];
+    double sungUntil = 0.0;
+    for (DateLyricsTimedLine *line in sung) {
+        if (!isfinite(sungUntil)) sungUntil = line.begin;
+        if (line.begin - sungUntil > DateLyricsBreakLength) {
+            DateLyricsTimedLine *pause = [DateLyricsTimedLine new];
+            pause.isBreak = YES;
+            pause.begin = sungUntil;
+            pause.end = line.begin;
+            pause.text = DateLyricsBreakText(DateLyricsBreakDots);
+            NSMutableArray<DateLyricsTimedWord *> *dots = [NSMutableArray array];
+            for (NSUInteger i = 0; i < DateLyricsBreakDots; i++) {
+                DateLyricsTimedWord *dot = [DateLyricsTimedWord new];
+                dot.begin = DateLyricsBreakDotTime(pause.begin, pause.end, i);
+                dot.end = DateLyricsBreakDotTime(pause.begin, pause.end, i + 1);
+                dot.text = [pause.text substringWithRange:NSMakeRange(i * 2, 1)];
+                dot.separatorBefore = i ? @" " : @"";
+                [dots addObject:dot];
+            }
+            pause.words = dots;
+            DateLyricsAssignCharacterRanges(pause);
+            DateLyricsInsertLine(all, pause, NO);
+        }
+        double end = line.end;
+        for (DateLyricsTimedWord *word in line.words) end = MAX(end, word.end);
+        // a line without an end lasts until the next one, so there is no break after it.
+        sungUntil = end > line.begin ? MAX(sungUntil, end) : INFINITY;
+    }
+    return [all copy];
+}
+
+// a datelyricsadlibstyle.
+static NSInteger DateLyricsAdlibSetting(void) {
+    return gDateLyricsShowAdlibs ? DateLyricsAdlibsInLine : gDateLyricsAdlibLines ? DateLyricsAdlibsSecondary : DateLyricsAdlibsOff;
+}
+
+static NSIndexSet *DateLyricsAdlibLetters(DateLyricsTimedLine *line, NSString **sourceOut);
+static DateLyricsTimedLine *DateLyricsAdlibLine(NSDictionary *piece) {
+    DateLyricsTimedLine *line = [DateLyricsTimedLine new];
+    NSMutableArray<DateLyricsTimedWord *> *words = [NSMutableArray array];
+    NSMutableString *text = [NSMutableString string];
+    for (NSDictionary *entry in piece[@"words"]) {
+        DateLyricsTimedWord *word = [DateLyricsTimedWord new];
+        word.begin = [entry[@"begin"] doubleValue];
+        word.end = [entry[@"end"] doubleValue];
+        word.text = entry[@"text"];
+        word.separatorBefore = entry[@"sep"];
+        word.background = [entry[@"bg"] boolValue];
+        [text appendFormat:@"%@%@", word.separatorBefore, word.text];
+        [words addObject:word];
+    }
+    line.begin = [piece[@"begin"] doubleValue];
+    line.end = [piece[@"end"] doubleValue];
+    line.words = words;
+    line.text = text;
+    line.isAdlib = YES;
+    line.whole = YES;
+    DateLyricsAssignCharacterRanges(line);
+    return line;
+}
+
+// without its ad-lib a line can start after the one that follows it, but they are played in this order.
+static NSArray<DateLyricsTimedLine *> *DateLyricsLinesInOrder(NSArray<DateLyricsTimedLine *> *lines) {
+    return [lines sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(DateLyricsTimedLine *x, DateLyricsTimedLine *y) {
+        double a = (DateLyricsGetFilteredLine(x) ?: x).begin, b = (DateLyricsGetFilteredLine(y) ?: y).begin;
+        return a < b ? NSOrderedAscending : a > b ? NSOrderedDescending : NSOrderedSame;
+    }];
+}
+
+// an ad-lib that stays in its line is in brackets too. without word timing it is only text, which stays as written.
+static DateLyricsTimedLine *DateLyricsInlineAdlibLine(DateLyricsTimedLine *line) {
+    if (!line.words.count || line.isBreak) return line;
+    NSMutableArray<NSDictionary *> *words = [NSMutableArray arrayWithCapacity:line.words.count];
+    for (DateLyricsTimedWord *word in line.words)
+        [words addObject:@{@"text": word.text ?: @"", @"sep": word.separatorBefore ?: @"", @"begin": @(word.begin), @"end": @(word.end), @"bg": @(word.isBackground)}];
+    NSArray<NSDictionary *> *bare = DateLyricsBracketAdlibs(words, DateLyricsAdlibLetters(line, NULL));
+    if (bare == words || !bare.count) return line;
+    DateLyricsTimedLine *same = DateLyricsAdlibLine(@{@"words": bare, @"begin": @(line.begin), @"end": @(line.end)});
+    same.isAdlib = NO;
+    return same;
+}
+
+// takes ad-libs out of their lines when they have one of their own. the rules are in datelyricsadlibs.h.
+static NSArray<DateLyricsTimedLine *> *DateLyricsAddAdlibLines(NSArray<DateLyricsTimedLine *> *lines, NSArray<DateLyricsTimedLine *> **smallOut) {
+    if (smallOut) *smallOut = nil;
+    if (!gDateLyricsAdlibLines && !gDateLyricsShowAdlibs) return DateLyricsLinesInOrder(lines);
+    if (!gDateLyricsAdlibLines) {
+        NSMutableArray<DateLyricsTimedLine *> *shown = [NSMutableArray arrayWithCapacity:lines.count];
+        for (DateLyricsTimedLine *line in lines) [shown addObject:DateLyricsInlineAdlibLine(line)];
+        return [shown copy];
+    }
+    NSMutableArray<NSDictionary *> *written = [NSMutableArray arrayWithCapacity:lines.count];
+    for (DateLyricsTimedLine *line in lines) {
+        NSMutableArray<NSDictionary *> *words = [NSMutableArray arrayWithCapacity:line.words.count];
+        for (DateLyricsTimedWord *word in line.words)
+            [words addObject:@{@"text": word.text ?: @"", @"sep": word.separatorBefore ?: @"", @"begin": @(word.begin), @"end": @(word.end)}];
+        [written addObject:@{@"begin": @(line.begin), @"end": @(line.end), @"words": words, @"hidden": DateLyricsAdlibLetters(line, NULL)}];
+    }
+    NSDictionary<NSString *, NSArray *> *places = DateLyricsPlaceAdlibs(written);
+    NSMutableArray<DateLyricsTimedLine *> *all = [NSMutableArray arrayWithCapacity:lines.count];
+    [lines enumerateObjectsUsingBlock:^(DateLyricsTimedLine *line, NSUInteger index, __unused BOOL *stop) {
+        NSDictionary *change = places[@"lines"][index];
+        if (change[@"gone"]) return;
+        // without word timing nothing says when an ad-lib is sung, so it stays in its line.
+        BOOL plain = !line.words.count && [written[index][@"hidden"] count];
+        if (plain || change.count) {
+            DateLyricsTimedLine *same = change[@"words"] ? DateLyricsAdlibLine(change) : [DateLyricsTimedLine new];
+            same.begin = change[@"begin"] ? [change[@"begin"] doubleValue] : line.begin;
+            same.end = change[@"end"] ? [change[@"end"] doubleValue] : line.end;
+            if (!change[@"words"]) {
+                same.text = line.text;
+                same.words = line.words ?: @[];
+                if (same.words.count) DateLyricsAssignCharacterRanges(same);
+            }
+            same.isAdlib = NO;
+            same.whole = YES;
+            line = same;
+        }
+        [all addObject:line];
+    }];
+    all = [DateLyricsLinesInOrder(all) mutableCopy];
+    for (NSDictionary *piece in places[@"own"]) DateLyricsInsertLine(all, DateLyricsAdlibLine(piece), YES);
+    NSMutableArray<DateLyricsTimedLine *> *small = [NSMutableArray array];
+    for (NSDictionary *piece in places[@"small"]) [small addObject:DateLyricsAdlibLine(piece)];
+    if (smallOut) *smallOut = small;
+    return [all copy];
+}
+
+static void DateLyricsPlaceLines(DateLyricsScore *score) {
+    NSArray<DateLyricsTimedLine *> *small = nil;
+    score.adlibs = DateLyricsAdlibSetting();
+    score.lines = DateLyricsAddBreaks(DateLyricsAddAdlibLines(score.writtenLines, &small));
+    score.smallLines = small;
+}
+
 @implementation DateLyricsScore
 - (instancetype)initWithJSONData:(NSData *)data {
     if ((self = [super init])) {
@@ -359,6 +463,7 @@ static BOOL DateLyricsSerializedLinesHaveTiming(NSArray *rawLines) {
         self.hasWordTiming = DateLyricsJSONNumber(json[@"hasWordTiming"]).boolValue;
 
         self.source = [json[@"source"] isKindOfClass:NSString.class] ? json[@"source"] : nil;
+        self.duration = DateLyricsJSONNumber(json[@"duration"]).doubleValue;
         self.revision = [json[@"revision"] isKindOfClass:NSString.class] ? json[@"revision"] : nil;
         NSArray *rawLines = json[@"lines"];
         if (self.trackId <= 0 || !DateLyricsSerializedLinesHaveTiming(rawLines)) return nil;
@@ -402,11 +507,19 @@ static BOOL DateLyricsSerializedLinesHaveTiming(NSArray *rawLines) {
                 if (self.hasWordTiming) break;
             }
         }
-        self.lines = parsedLines;
+        self.writtenLines = [parsedLines copy];
+        DateLyricsPlaceLines(self);
     }
     return self;
 }
 @end
+
+// hiding or showing ad-libs moves the breaks.
+static BOOL DateLyricsUpdateBreaks(DateLyricsScore *score) {
+    if (!score || score.adlibs == DateLyricsAdlibSetting()) return NO;
+    DateLyricsPlaceLines(score);
+    return YES;
+}
 
 @interface DateLyricsWordResolverState : NSObject
 @property (nonatomic, weak) DateLyricsTimedLine *line;
@@ -422,26 +535,42 @@ static BOOL DateLyricsSerializedLinesHaveTiming(NSArray *rawLines) {
 @property (nonatomic, assign) NSRange progressiveRange;
 @property (nonatomic, assign) NSTimeInterval progressiveBegin;
 @property (nonatomic, assign) NSTimeInterval progressiveEnd;
-@property (nonatomic, assign) NSTimeInterval activeForegroundWordBegin;
 @property (nonatomic, assign) NSUInteger foregroundProgressStart;
 @property (nonatomic, assign) NSUInteger foregroundProgressEnd;
+@property (nonatomic, copy) NSDictionary *sweep;
 @end
 
 @implementation DateLyricsWordResolverState
 @end
 
 static DateLyricsWordResolverState *gDateLyricsWordResolverState = nil;
+static DateLyricsWordResolverState *gDateLyricsSmallResolverState = nil;
 
-static NSUInteger gDateLyricsSuitabilityScans = 0;
-static NSUInteger gDateLyricsSuitabilityCacheHits = 0;
+// where the words of a line are, from the start if it was another line until now.
+static DateLyricsWordResolverState *DateLyricsResolverStateFor(DateLyricsWordResolverState *state, DateLyricsTimedLine *line, NSInteger trackID) {
+    if (state && state.line == line && state.trackID == trackID && state.showAdlibs == gDateLyricsShowAdlibs) return state;
+    if (!state) state = [DateLyricsWordResolverState new];
+    state.line = line;
+    state.trackID = trackID;
+    state.showAdlibs = gDateLyricsShowAdlibs;
+    state.lastElapsed = -1.0;
+    state.nextStartIndex = 0;
+    state.completedRanges = [NSMutableArray array];
+    state.progressSegments = [NSMutableArray array];
+    state.activeRange = NSMakeRange(NSNotFound, 0);
+    state.progressiveRange = NSMakeRange(NSNotFound, 0);
+    state.foregroundProgressStart = NSNotFound;
+    state.foregroundProgressEnd = 0;
+    state.sweep = nil;
+    return state;
+}
+
 
 static BOOL DateLyricsIsLineSuitableForOptimizedResolver(DateLyricsTimedLine *line) {
     if (!line) return NO;
     if (line.amlResolverSuitability != 0) {
-        gDateLyricsSuitabilityCacheHits++;
         return line.amlResolverSuitability == 1;
     }
-    gDateLyricsSuitabilityScans++;
     if (!line.characterRangesValid) {
         line.amlResolverSuitability = 3;
         return NO;
@@ -449,7 +578,7 @@ static BOOL DateLyricsIsLineSuitableForOptimizedResolver(DateLyricsTimedLine *li
     NSTimeInterval lastBegin = -1.0;
     NSTimeInterval lastEnd = -1.0;
     for (DateLyricsTimedWord *word in line.words) {
-        if (word.characterRange.location == NSNotFound || word.isBackground || word.begin < lastBegin || word.end < word.begin || word.begin < lastEnd - 0.05) {
+        if (word.characterRange.location == NSNotFound || word.isBackground || word.begin < lastBegin || word.end < word.begin || word.begin < lastEnd - 0.05 || word.end < lastEnd) {
             line.amlResolverSuitability = 2;
             return NO;
         }
@@ -460,14 +589,58 @@ static BOOL DateLyricsIsLineSuitableForOptimizedResolver(DateLyricsTimedLine *li
     return YES;
 }
 
+// only a line that is sung in order can be lit by one moving edge.
+static NSArray<NSDictionary *> *DateLyricsSungUnitsForLine(DateLyricsTimedLine *line) {
+    if (!DateLyricsIsLineSuitableForOptimizedResolver(line)) return nil;
+    if (!line.amlSungUnits) {
+        NSMutableArray *parts = [NSMutableArray array];
+        for (DateLyricsTimedWord *word in line.words)
+            [parts addObject:@{@"loc": @(word.characterRange.location), @"len": @(word.characterRange.length), @"begin": @(word.begin), @"end": @(word.end)}];
+        line.amlSungUnits = DateLyricsSungUnits(line.text, parts) ?: @[];
+    }
+    return line.amlSungUnits.count ? line.amlSungUnits : nil;
+}
+
+// the line with its last words lit in time, when it leaves before they are sung.
+static DateLyricsTimedLine *DateLyricsLineLeaving(DateLyricsTimedLine *line, NSTimeInterval leave) {
+    NSTimeInterval end = -1.0;
+    for (DateLyricsTimedWord *word in line.words) end = MAX(end, word.end);
+    if (line.isBreak || !DateLyricsSungHurries(line.begin, end, leave)) return line;
+    if (line.amlLeaving && line.amlLeavingAt == leave) return line.amlLeaving;
+    DateLyricsTimedLine *leaving = [DateLyricsTimedLine new];
+    NSMutableArray<DateLyricsTimedWord *> *words = [NSMutableArray array];
+    for (DateLyricsTimedWord *word in line.words) {
+        DateLyricsTimedWord *hurried = [DateLyricsTimedWord new];
+        hurried.begin = DateLyricsSungHurry(word.begin, line.begin, end, leave);
+        hurried.end = DateLyricsSungHurry(word.end, line.begin, end, leave);
+        hurried.text = word.text; hurried.separatorBefore = word.separatorBefore;
+        hurried.background = word.isBackground; hurried.characterRange = word.characterRange;
+        [words addObject:hurried];
+    }
+    leaving.begin = line.begin; leaving.end = line.end; leaving.text = line.text; leaving.words = words;
+    leaving.canonicalMapped = line.canonicalMapped; leaving.isAdlib = line.isAdlib; leaving.whole = line.whole;
+    leaving.characterRangesValid = line.characterRangesValid;
+    leaving.amlSungUnits = DateLyricsSungUnitsLeaving(DateLyricsSungUnitsForLine(line), line.begin, end, leave) ?: @[];
+    leaving.amlResolverSuitability = line.amlResolverSuitability;
+    line.amlLeaving = leaving; line.amlLeavingAt = leave;
+    return leaving;
+}
+
+// the smooth highlight runs slightly ahead of the song, as in apple music.
+static double DateLyricsSungLead(DateLyricsTimedLine *line) {
+    return !line.isBreak && DateLyricsSungUnitsForLine(line) ? kDateLyricsSungHeadstart : 0.0;
+}
+
 static DateLyricsTimedLine *DateLyricsGetFilteredLine(DateLyricsTimedLine *line);
 static NSDictionary *DateLyricsMakePayload(NSString *text, NSRange activeRange);
 static NSDictionary *DateLyricsMakePayloadWithBackgroundRange(NSString *text, NSRange activeRange, NSRange backgroundRange);
 static void DateLyricsSetRangeFields(NSMutableDictionary *payload, NSString *prefix, NSRange range);
 static void DateLyricsApplyCurrentLineToAllCoverSheets(void);
+static NSSet<_UIAnimatingLabel *> *DateLyricsAttachedDateLabels(void);
+static void DateLyricsUpdateSmallLine(_UIAnimatingLabel *label);
 static void DateLyricsStopMarquee(_UIAnimatingLabel *label);
 static UIView *DateLyricsDetachMarquee(_UIAnimatingLabel *label);
-static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, NSDictionary *payload, BOOL *didRebuild);
+static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, NSDictionary *payload);
 static void DateLyricsRefreshMarqueeContent(_UIAnimatingLabel *label);
 
 // mixed scores can contain word-timed lines and line-timed fallbacks together.
@@ -619,6 +792,7 @@ static NSDictionary *DateLyricsResolveWordPayloadFullScan(DateLyricsTimedLine *l
         if (activeForegroundCount != 1) progressiveRange = NSMakeRange(NSNotFound, 0);
         mutableWordPayload[@"progressSegments"] = [progressSegments copy];
         mutableWordPayload[@"completedRanges"] = [completedRanges copy];
+        mutableWordPayload[@"units"] = DateLyricsSungUnitsForLine(line);
         mutableWordPayload[@"progressActive"] = @(progressSegments.count > 0);
         DateLyricsSetRangeFields(mutableWordPayload, @"focus", focusForegroundRange);
         DateLyricsSetRangeFields(mutableWordPayload, @"focusBg", focusBackgroundRange);
@@ -642,6 +816,16 @@ static NSDictionary *DateLyricsResolveWordPayloadFullScan(DateLyricsTimedLine *l
     return nil;
 }
 
+// these lines are sung in order, so the latest word that has begun holds the focus,
+// also through the silence after it. the full scan above does the same.
+static void DateLyricsFocusStartedWord(DateLyricsWordResolverState *state, DateLyricsTimedWord *word) {
+    state.activeRange = word.characterRange;
+    if (word.text.length > 0) state.sweep = @{@"loc": @(word.characterRange.location), @"len": @(word.characterRange.length),
+                                              @"begin": @(word.begin), @"end": @(word.end), @"lane": @"foreground"};
+    if (state.foregroundProgressStart == NSNotFound) state.foregroundProgressStart = word.characterRange.location;
+    state.foregroundProgressEnd = MAX(state.foregroundProgressEnd, NSMaxRange(word.characterRange));
+}
+
 static NSDictionary *DateLyricsResolveWordPayloadFastPath(DateLyricsWordResolverState *state, NSTimeInterval elapsedTime, NSTimeInterval *nextWordStartOut, BOOL *isLineFinishedOut) {
     DateLyricsTimedLine *line = state.line;
     if (elapsedTime < state.lastElapsed) {
@@ -650,11 +834,9 @@ static NSDictionary *DateLyricsResolveWordPayloadFastPath(DateLyricsWordResolver
         [state.progressSegments removeAllObjects];
         state.activeRange = NSMakeRange(NSNotFound, 0);
         state.progressiveRange = NSMakeRange(NSNotFound, 0);
-        state.progressiveBegin = -1.0;
-        state.progressiveEnd = -1.0;
-        state.activeForegroundWordBegin = -1.0;
         state.foregroundProgressStart = NSNotFound;
         state.foregroundProgressEnd = 0;
+        state.sweep = nil;
         // simple binary search for the first uncompleted word
         NSUInteger low = 0;
         NSUInteger high = line.words.count;
@@ -676,21 +858,21 @@ static NSDictionary *DateLyricsResolveWordPayloadFastPath(DateLyricsWordResolver
                                                    @"len": @(word.characterRange.length),
                                                    @"lane": @"foreground"}];
             }
+            DateLyricsFocusStartedWord(state, word);
         }
     }
 
     state.lastElapsed = elapsedTime;
     BOOL isLineFinished = YES;
-    NSTimeInterval minWordBegin = -1.0;
 
     // we only care about words from nextstartindex onwards for progress
     [state.progressSegments removeAllObjects];
+    state.progressiveRange = NSMakeRange(NSNotFound, 0);
     NSUInteger newNextStart = state.nextStartIndex;
 
     for (NSUInteger i = state.nextStartIndex; i < line.words.count; i++) {
         DateLyricsTimedWord *word = line.words[i];
         if (word.end > elapsedTime) isLineFinished = NO;
-        if (minWordBegin < 0 || word.begin < minWordBegin) minWordBegin = word.begin;
 
         BOOL isActive = elapsedTime >= word.begin && elapsedTime < word.end;
         if (word.end <= elapsedTime) {
@@ -708,23 +890,12 @@ static NSDictionary *DateLyricsResolveWordPayloadFastPath(DateLyricsWordResolver
                                                 @"lane": @"foreground"}];
         }
 
-        if (isActive) {
-            if (state.progressiveRange.location == NSNotFound) {
-                state.progressiveRange = word.characterRange;
-                state.progressiveBegin = word.begin;
-                state.progressiveEnd = word.end;
-            }
-            if (state.activeRange.location == NSNotFound || word.begin >= state.activeForegroundWordBegin) {
-                state.activeRange = word.characterRange;
-                state.activeForegroundWordBegin = word.begin;
-            }
+        if (isActive && state.progressiveRange.location == NSNotFound) {
+            state.progressiveRange = word.characterRange;
+            state.progressiveBegin = word.begin;
+            state.progressiveEnd = word.end;
         }
-        if (elapsedTime >= word.begin && state.foregroundProgressStart == NSNotFound) {
-            state.foregroundProgressStart = word.characterRange.location;
-        }
-        if (elapsedTime >= word.begin) {
-            state.foregroundProgressEnd = MAX(state.foregroundProgressEnd, NSMaxRange(word.characterRange));
-        }
+        if (elapsedTime >= word.begin) DateLyricsFocusStartedWord(state, word);
     }
 
     state.nextStartIndex = newNextStart;
@@ -745,7 +916,9 @@ static NSDictionary *DateLyricsResolveWordPayloadFastPath(DateLyricsWordResolver
         finalActiveRange = NSMakeRange(state.foregroundProgressStart, state.foregroundProgressEnd - state.foregroundProgressStart);
     }
 
-    BOOL isLineStarted = (minWordBegin < 0) || (elapsedTime >= minWordBegin);
+    // look at the first word of the line, not the first one still to come: the
+    // line must not count as "not started" again in the silence between two words.
+    BOOL isLineStarted = line.words.count == 0 || elapsedTime >= line.words.firstObject.begin;
 
     NSDictionary *baseWordPayload = DateLyricsMakePayloadWithBackgroundRange(line.text, finalActiveRange, NSMakeRange(NSNotFound, 0));
     NSMutableDictionary *mutableWordPayload = [(baseWordPayload ?: @{}) mutableCopy];
@@ -754,6 +927,10 @@ static NSDictionary *DateLyricsResolveWordPayloadFastPath(DateLyricsWordResolver
         mutableWordPayload[@"progressSegments"] = [state.progressSegments copy];
         mutableWordPayload[@"completedRanges"] = [state.completedRanges copy];
         mutableWordPayload[@"progressActive"] = @(state.progressSegments.count > 0);
+        // the latest word that has begun, also after it ends: everything before it is sung and
+        // everything after it is not, so one moving mask can light the whole line.
+        mutableWordPayload[@"sweep"] = state.sweep;
+        mutableWordPayload[@"units"] = DateLyricsSungUnitsForLine(line);
         DateLyricsSetRangeFields(mutableWordPayload, @"focus", state.activeRange);
         DateLyricsSetRangeFields(mutableWordPayload, @"focusBg", NSMakeRange(NSNotFound, 0));
 
@@ -781,7 +958,10 @@ static NSDictionary *DateLyricsResolveWordPayloadFastPath(DateLyricsWordResolver
     return nil;
 }
 
+static NSTimeInterval DateLyricsStayOfLine(NSInteger index, NSTimeInterval begin, NSTimeInterval nextBegin);
+static NSTimeInterval gDateLyricsLineAhead = 0.0; // a line that came in early is asked for by a later time than its words
 static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInterval elapsedTime, NSInteger *cursorInOut, NSTimeInterval *nextTriggerOut, NSTimeInterval *nextLineTriggerOut, BOOL isPreview) {
+    NSTimeInterval wordTime = elapsedTime - gDateLyricsLineAhead;
     if (!score || score.lines.count == 0) {
         if (nextTriggerOut) *nextTriggerOut = -1.0;
         if (nextLineTriggerOut) *nextLineTriggerOut = -1.0;
@@ -806,6 +986,9 @@ static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInte
             DateLyricsTimedLine *line = DateLyricsGetFilteredLine(lines[i]);
             if (!line) continue;
             if (line.begin > elapsedTime) break;
+            // two lines can share one start time, such as a line and its translation or
+            // two singers. the first one written in the file is the one to show.
+            if (resolvedLineIndex >= 0 && line.begin <= DateLyricsGetFilteredLine(lines[resolvedLineIndex]).begin) continue;
             resolvedLineIndex = i;
         }
     }
@@ -816,6 +999,12 @@ static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInte
             if (!line) continue;
             if (elapsedTime >= line.begin) {
                 resolvedLineIndex = i;
+                for (NSInteger j = i - 1; j >= 0; j--) {
+                    DateLyricsTimedLine *earlier = DateLyricsGetFilteredLine(lines[j]);
+                    if (!earlier) continue;
+                    if (earlier.begin != line.begin) break;
+                    resolvedLineIndex = j;
+                }
                 break;
             }
         }
@@ -823,38 +1012,39 @@ static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInte
 
     if (cursorInOut) *cursorInOut = resolvedLineIndex;
 
+    NSTimeInterval upcomingLineBegin = -1.0;
+    NSInteger scanStartIndex = (resolvedLineIndex >= 0) ? (resolvedLineIndex + 1) : 0;
+    for (NSInteger i = scanStartIndex; i < (NSInteger)lines.count; i++) {
+        DateLyricsTimedLine *upcomingLine = DateLyricsGetFilteredLine(lines[i]);
+        if (upcomingLine && upcomingLine.begin > elapsedTime) {
+            upcomingLineBegin = upcomingLine.begin;
+            break;
+        }
+    }
+
     if (resolvedLineIndex >= 0) {
         DateLyricsTimedLine *line = DateLyricsGetFilteredLine(lines[resolvedLineIndex]);
+        NSTimeInterval stay = upcomingLineBegin >= 0.0 ? DateLyricsStayOfLine(resolvedLineIndex, line.begin, upcomingLineBegin) : 0.0;
+        if (stay > 0.0) line = DateLyricsLineLeaving(line, line.begin + stay + DateLyricsSungLead(line));
         if (line && elapsedTime >= line.begin) {
 
             selectedLineID = @(line.begin);
 
+            // the word position is needed for highlighting and for choosing the visible piece of a
+            // split line. always-on needs only one update per line.
             if (!gDateLyricsAlwaysOnDisplay && DateLyricsLineHasWordTiming(line)) {
                 BOOL isLineFinished = YES;
 
                 if (!isPreview && DateLyricsIsLineSuitableForOptimizedResolver(line)) {
-                    if (!gDateLyricsWordResolverState) gDateLyricsWordResolverState = [DateLyricsWordResolverState new];
-                    if (gDateLyricsWordResolverState.line != line ||
-                        gDateLyricsWordResolverState.trackID != score.trackId ||
-                        gDateLyricsWordResolverState.showAdlibs != gDateLyricsShowAdlibs) {
-
-                        gDateLyricsWordResolverState.line = line;
-                        gDateLyricsWordResolverState.trackID = score.trackId;
-                        gDateLyricsWordResolverState.showAdlibs = gDateLyricsShowAdlibs;
-                        gDateLyricsWordResolverState.lastElapsed = -1.0;
-                        gDateLyricsWordResolverState.nextStartIndex = 0;
-                        gDateLyricsWordResolverState.completedRanges = [NSMutableArray array];
-                        gDateLyricsWordResolverState.progressSegments = [NSMutableArray array];
-                        gDateLyricsWordResolverState.activeRange = NSMakeRange(NSNotFound, 0);
-                        gDateLyricsWordResolverState.progressiveRange = NSMakeRange(NSNotFound, 0);
-                        gDateLyricsWordResolverState.progressiveBegin = -1.0;
-                        gDateLyricsWordResolverState.progressiveEnd = -1.0;
-                        gDateLyricsWordResolverState.activeForegroundWordBegin = -1.0;
-                        gDateLyricsWordResolverState.foregroundProgressStart = NSNotFound;
-                        gDateLyricsWordResolverState.foregroundProgressEnd = 0;
+                    gDateLyricsWordResolverState = DateLyricsResolverStateFor(gDateLyricsWordResolverState, line, score.trackId);
+                    double lead = DateLyricsSungLead(line);
+                    wordPayload = DateLyricsResolveWordPayloadFastPath(gDateLyricsWordResolverState, wordTime + lead, &nextWordStart, &isLineFinished);
+                    if (nextWordStart >= 0.0) nextWordStart -= lead;
+                    if (lead > 0.0 && wordPayload) {
+                        NSMutableDictionary *ahead = [wordPayload mutableCopy];
+                        ahead[@"lead"] = @(lead);
+                        wordPayload = [ahead copy];
                     }
-
-                    wordPayload = DateLyricsResolveWordPayloadFastPath(gDateLyricsWordResolverState, elapsedTime, &nextWordStart, &isLineFinished);
                 } else {
                     wordPayload = DateLyricsResolveWordPayloadFullScan(line, elapsedTime, &nextWordStart, &isLineFinished);
                 }
@@ -874,23 +1064,25 @@ static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInte
                     NSMutableDictionary *m = [wordPayload mutableCopy];
                     m[@"timed"] = @YES;
                     m[@"lineId"] = selectedLineID;
+                    // some files give only the start of a line. it lasts until the next one then.
+                    NSTimeInterval lineEnd = line.end;
+                    for (NSInteger i = resolvedLineIndex + 1; lineEnd <= line.begin && i < (NSInteger)lines.count; i++) lineEnd = lines[i].begin;
                     m[@"lineBegin"] = @(line.begin);
-                    m[@"lineEnd"] = @(line.end);
-                    if (line.end > line.begin) m[@"lineDuration"] = @(line.end - line.begin);
+                    m[@"lineEnd"] = @(lineEnd);
+                    if (lineEnd > line.begin) m[@"lineDuration"] = @(lineEnd - line.begin);
+                    // plain timestamps end a line where the next one starts, which can be after a
+                    // long break. finish scrolling about when it has been sung.
+                    if (!line.words.count && lineEnd > line.begin) m[@"scrollDuration"] = @(MIN(lineEnd - line.begin, MAX(4.0, line.text.length / 8.0)));
                     wordPayload = [m copy];
                 }
             }
         }
     }
 
-    NSTimeInterval upcomingLineBegin = -1.0;
-    NSInteger scanStartIndex = (resolvedLineIndex >= 0) ? (resolvedLineIndex + 1) : 0;
-    for (NSInteger i = scanStartIndex; i < (NSInteger)lines.count; i++) {
-        DateLyricsTimedLine *upcomingLine = DateLyricsGetFilteredLine(lines[i]);
-        if (upcomingLine && upcomingLine.begin > elapsedTime) {
-            upcomingLineBegin = upcomingLine.begin;
-            break;
-        }
+    if (wordPayload && (lines[resolvedLineIndex].isBreak || lines[resolvedLineIndex].isAdlib)) {
+        NSMutableDictionary *marked = [wordPayload mutableCopy];
+        marked[lines[resolvedLineIndex].isBreak ? @"break" : @"adlib"] = @YES;
+        wordPayload = [marked copy];
     }
 
     if (upcomingLineBegin >= 0.0 && (nextWordStart < 0 || upcomingLineBegin < nextWordStart)) {
@@ -898,7 +1090,8 @@ static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInte
     }
 
     NSTimeInterval nextTrigger = -1.0;
-    if (nextWordStart > elapsedTime) nextTrigger = nextWordStart;
+    // rounding can put it a hair before now.
+    if (nextWordStart >= 0.0) nextTrigger = nextWordStart > wordTime ? nextWordStart : wordTime + 0.001;
 
     // hold internal gaps, but do not leave the final lyric on screen forever
     // after playback stops or the mediaremote session disappears.
@@ -921,10 +1114,72 @@ static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInte
         }
     }
 
+    // a long line has scrolled to its end by the time it leaves.
+    if (wordPayload && upcomingLineBegin >= 0.0) {
+        NSTimeInterval stay = DateLyricsStayOfLine(resolvedLineIndex, [wordPayload[@"lineBegin"] doubleValue], upcomingLineBegin);
+        NSTimeInterval scroll = [wordPayload[@"scrollDuration"] ?: wordPayload[@"lineDuration"] doubleValue];
+        if (stay > 0.0 && stay < scroll) {
+            NSMutableDictionary *leaving = [wordPayload mutableCopy];
+            leaving[@"scrollDuration"] = @(stay);
+            wordPayload = [leaving copy];
+        }
+    }
+
     if (nextTriggerOut) *nextTriggerOut = nextTrigger;
     if (nextLineTriggerOut) *nextLineTriggerOut = upcomingLineBegin;
 
     return wordPayload;
+}
+
+// the ad-lib that stands under the main line, for as many lines as it is sung. a line that came in early brings
+// its own along, but one that has more to sing stays. its words follow the song itself.
+static NSDictionary *DateLyricsResolveSmallLine(DateLyricsScore *score, NSTimeInterval lineTime, NSTimeInterval wordTime, NSTimeInterval *nextTriggerInOut) {
+    NSArray<DateLyricsTimedLine *> *lines = score.smallLines;
+    NSUInteger found = NSNotFound, upcoming = 0;
+    while (upcoming < lines.count && lines[upcoming].begin <= lineTime) found = upcoming++;
+    double (^over)(DateLyricsTimedLine *) = ^double(DateLyricsTimedLine *small) { return small.words.lastObject.end; };
+    if (found != NSNotFound && found > 0 && wordTime < over(lines[found - 1]) && wordTime < lines[found].words.firstObject.begin) found--;
+    DateLyricsTimedLine *line = found == NSNotFound ? nil : lines[found];
+    __block NSTimeInterval next = nextTriggerInOut ? *nextTriggerInOut : -1.0;
+    void (^wake)(NSTimeInterval) = ^(NSTimeInterval time) { if (isfinite(time) && time > wordTime && (next < 0.0 || time < next)) next = time; };
+    if (upcoming < lines.count) wake(lines[upcoming].begin);
+    if (line) {
+        wake(line.end);
+        wake(over(line));
+        if (found + 1 < upcoming) wake(lines[found + 1].words.firstObject.begin);
+        if (lineTime >= line.end && wordTime >= over(line)) line = nil;
+    }
+    NSMutableDictionary *payload = nil;
+    if (line.text.length) {
+        if (gDateLyricsAlwaysOnDisplay) payload = [@{@"text": line.text} mutableCopy];
+        else {
+            BOOL finished = NO;
+            NSTimeInterval nextWord = -1.0;
+            double lead = DateLyricsSungLead(line);
+            gDateLyricsSmallResolverState = DateLyricsResolverStateFor(gDateLyricsSmallResolverState, line, score.trackId);
+            payload = [DateLyricsResolveWordPayloadFastPath(gDateLyricsSmallResolverState, wordTime + lead, &nextWord, &finished) mutableCopy];
+            if (nextWord >= 0.0) wake(MAX(nextWord - lead, wordTime + 0.001));
+            if (lead > 0.0) payload[@"lead"] = @(lead);
+        }
+        payload[@"lineId"] = [NSString stringWithFormat:@"small %.3f", line.words.firstObject.begin];
+        payload[@"small"] = @YES;
+    }
+    if (nextTriggerInOut) *nextTriggerInOut = next;
+    return [payload copy];
+}
+
+static NSDictionary *DateLyricsWithSmallLine(DateLyricsScore *score, NSDictionary *payload, NSTimeInterval lineTime, NSTimeInterval wordTime, NSTimeInterval *nextTriggerInOut) {
+    if (!payload || (!score.smallLines.count && !payload[@"smallLine"])) return payload;
+    NSMutableDictionary *both = [payload mutableCopy];
+    both[@"smallLine"] = [payload[@"break"] boolValue] ? nil : DateLyricsResolveSmallLine(score, lineTime, wordTime, nextTriggerInOut);
+    return [both copy];
+}
+
+static BOOL DateLyricsSameMainLine(NSDictionary *payload, NSDictionary *other) {
+    if (!payload || !other || [payload[@"smallLine"] isEqual:other[@"smallLine"]]) return NO;
+    NSMutableDictionary *one = [payload mutableCopy], *two = [other mutableCopy];
+    one[@"smallLine"] = two[@"smallLine"] = nil;
+    return [one isEqual:two];
 }
 
 
@@ -1015,25 +1270,23 @@ static BOOL gDateLyricsCoverSheetVisible = YES;
 static BOOL DateLyricsRenderingActive(void) {
     return gDateLyricsScreenIsOn && (gDateLyricsCoverSheetVisible || gDateLyricsAlwaysOnDisplay);
 }
-static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason);
+static void DateLyricsSetCoverSheetVisible(BOOL visible);
 static BOOL gDateLyricsDisplayWakeInProgress = NO;
 static NSUInteger gDateLyricsDisplayModeRequestGeneration = 0;
 static BOOL gDateLyricsForceLowercase = NO;
-static BOOL gDateLyricsWordHighlighting = YES;
-static BOOL gDateLyricsProgressiveFill = YES;
 static NSInteger gDateLyricsActiveMarqueeCount = 0;
 static NSUInteger gDateLyricsAnchorGeneration = 0;
 static NSUInteger gDateLyricsLastResolvedAnchorGeneration = 0;
 static BOOL gDateLyricsUseCustomFont = NO;
 static NSString *gDateLyricsCustomFontName = @"AvenirNext-Regular";
-static BOOL gDateLyricsTransitionsEnabled = YES;
-static NSInteger gDateLyricsTransitionStyle = 1;
-static NSTimeInterval gDateLyricsTransitionDuration = 0.33;
-static BOOL gDateLyricsSplitLongLines = NO;
-static BOOL gDateLyricsMarqueeEnabled = YES;
+static double gDateLyricsLineGap = 0.0; // the pause before the line that comes in
+static double gDateLyricsLineGapBegin = -1.0; // and which line that is
 BOOL gDateLyricsShowAdlibs = YES;
+BOOL gDateLyricsBreakDots = YES;
+NSInteger gDateLyricsBreakStyle = DateLyricsBreakStyleBars;
 
-static NSTimeInterval gDateLyricsPauseTimeout = 5.0;
+// how long a paused line stays before the date comes back.
+static const NSTimeInterval gDateLyricsPauseTimeout = 3.0;
 static BOOL gDateLyricsMusixmatchEnabled = YES;
 static BOOL gDateLyricsLRCLIBEnabled = YES;
 static BOOL gDateLyricsMegalobizEnabled = YES;
@@ -1041,9 +1294,7 @@ static BOOL gDateLyricsQQMusicEnabled = YES;
 static BOOL gDateLyricsNetEaseEnabled = YES;
 static NSArray<NSString *> *gDateLyricsProviderOrder = nil;
 static BOOL gDateLyricsRelaxedMatching = NO;
-static NSInteger gDateLyricsRequestTimeout = DateLyricsDefaultRequestTimeout;
 // owned by glyricsqueue, including completions and cancellation barriers.
-static BOOL gDateLyricsExternalAppsEnabled = YES;
 // owned by the provider queue; external lookups never require music injection.
 static NSInteger gDateLyricsSelectedExternalTrack = 0;
 static BOOL DateLyricsMusixmatchServiceEnabled(void) {
@@ -1088,27 +1339,22 @@ static NSArray<NSString *> *DateLyricsActiveProviders(void) {
     }
     return active;
 }
-static BOOL DateLyricsMusixmatchAllowedForTrack(NSInteger trackID) {
-    return gDateLyricsMusixmatchEnabled && (!DateLyricsIsExternalTrack(trackID) || gDateLyricsExternalAppsEnabled);
-}
 
 static BOOL DateLyricsProgressiveFillAvailable(void) {
-    return !gDateLyricsAlwaysOnDisplay && gDateLyricsProgressiveFill && gDateLyricsWordHighlighting;
+    return !gDateLyricsAlwaysOnDisplay;
 }
 
 static BOOL DateLyricsMarqueeAvailable(void) {
-    return !gDateLyricsAlwaysOnDisplay && gDateLyricsMarqueeEnabled;
+    return !gDateLyricsAlwaysOnDisplay;
 }
 
 static BOOL DateLyricsTransitionsAvailable(void) {
-    return !gDateLyricsAlwaysOnDisplay && gDateLyricsTransitionsEnabled;
+    return !gDateLyricsAlwaysOnDisplay;
 }
 
 static NSHashTable<CSProminentSubtitleDateView *> *gDateLyricsDateViews = nil;
 static NSHashTable<UIView *> *gDateLyricsWidgetSlots = nil;
 static NSDictionary *gDateLyricsCurrentPayload = nil;
-static id gDateLyricsAODTailLine = nil;
-static NSInteger gDateLyricsAODTailTrack = 0;
 
 // springboard playback clock
 static DateLyricsScore *gDateLyricsCurrentScore = nil;
@@ -1121,15 +1367,17 @@ static void DateLyricsInvalidateScoreLoad(void) {
 static void DateLyricsRequestScoreLoad(void);
 static NSDictionary *gDateLyricsLocalAnchor = nil; // { elapsed, rate, athosttime, trackid }
 static NSDictionary *gDateLyricsStagedAnchor = nil;
+// external apps (Spotify...) publish a position that lags at start/seek and catches up
+// later. measured at the first pause after such an anchor, then applied to the next ones.
+static NSTimeInterval gDateLyricsExternalLead = 0.0;
 static dispatch_source_t gDateLyricsTicker = nil;
 static NSUInteger gDateLyricsTickerGeneration = 0;
 static NSTimeInterval gDateLyricsTickerDeadline = 0.0;
-static NSUInteger gDateLyricsTickerCreates = 0;
-static NSUInteger gDateLyricsTickerRearms = 0;
-static NSUInteger gDateLyricsTickerFires = 0;
 static dispatch_source_t gDateLyricsPauseHideTimer = nil;
 static NSTimeInterval gDateLyricsPauseHideDeadline = 0.0;
 static NSInteger gDateLyricsResolverCursor = -1;
+static double DateLyricsElapsedAt(NSTimeInterval time);
+static NSTimeInterval DateLyricsMonotonicTime(void);
 // bumped when a render-affecting payload, track, or preference changes. labels
 // use it to avoid rebuilding the same attributed string on every uikit layout.
 static NSUInteger gDateLyricsRenderGeneration = 1;
@@ -1140,13 +1388,44 @@ static NSInteger gDateLyricsLastResolvedTrackId = 0;
 static NSTimeInterval gDateLyricsLastResolvedElapsed = -1.0;
 
 static BOOL gDateLyricsLastResolutionWasBackwardSeek = NO;
-// start a forward line transition slightly before its score timestamp.  this
-// is deliberately fixed rather than exposed as another preference: 50 ms is
-// small enough to preserve the score's timing while hiding timer/notification
-// latency on the lock screen.  syllable updates themselves remain on time.
+// a line comes in before it is sung, so that it is there in time. see datelyricslinelead.
 static const NSTimeInterval kDateLyricsLineTransitionLead = 0.05;
+static NSTimeInterval DateLyricsLeadForNextLine(NSInteger index, NSTimeInterval nextBegin, double *pause) {
+    NSArray<DateLyricsTimedLine *> *lines = gDateLyricsCurrentScore.lines;
+    DateLyricsTimedLine *line = index >= 0 && index < (NSInteger)lines.count ? DateLyricsGetFilteredLine(lines[index]) : nil;
+    NSTimeInterval end = -1.0;
+    for (DateLyricsTimedWord *word in line.words) end = MAX(end, word.end);
+    // some files give only the start of a line. it lasts until the next one then.
+    if (line && end < 0.0) end = line.end > line.begin ? MIN(line.end, nextBegin) : nextBegin;
+    double gap = line ? MAX(0.0, nextBegin - end) : 1.0;
+    if (pause) *pause = gap;
+    // the picture of a break ends by itself, right at the next line.
+    if (index >= 0 && index < (NSInteger)lines.count && lines[index].isBreak) return kDateLyricsLineTransitionLead;
+    for (NSInteger i = index + 1; i < (NSInteger)lines.count && lines[i].begin <= nextBegin; i++)
+        if (lines[i].isBreak && lines[i].begin == nextBegin) return kDateLyricsLineTransitionLead;
+    return DateLyricsLineLead(line ? line.begin : -HUGE_VAL, line ? end : -HUGE_VAL, nextBegin, DateLyricsLineChangeLength(gap));
+}
+/// how long from now until the line after this one comes in.
+static NSTimeInterval DateLyricsRoomForLine(NSDictionary *payload) {
+    NSArray<DateLyricsTimedLine *> *lines = gDateLyricsCurrentScore.lines;
+    NSInteger index = gDateLyricsResolverCursor;
+    double rate = [gDateLyricsLocalAnchor[@"rate"] doubleValue], begin = [payload[@"lineBegin"] doubleValue];
+    if (rate <= 0.0 || index < 0 || index >= (NSInteger)lines.count || lines[index].begin != begin) return HUGE_VAL;
+    for (NSInteger i = index + 1; i < (NSInteger)lines.count; i++) {
+        DateLyricsTimedLine *next = DateLyricsGetFilteredLine(lines[i]);
+        if (next && next.begin > begin)
+            return (next.begin - DateLyricsLeadForNextLine(index, next.begin, NULL) - DateLyricsElapsedAt(DateLyricsMonotonicTime())) / rate - 0.02;
+    }
+    return HUGE_VAL;
+}
+/// how long a line is on screen in its own time. 0 if nothing has to know.
+static NSTimeInterval DateLyricsStayOfLine(NSInteger index, NSTimeInterval begin, NSTimeInterval nextBegin) {
+    if (!DateLyricsTransitionsAvailable()) return 0.0;
+    return nextBegin - DateLyricsLeadForNextLine(index, nextBegin, NULL) - begin;
+}
 static NSDictionary *gDateLyricsEarlyLinePayload = nil;
 static NSTimeInterval gDateLyricsEarlyLineBegin = -1.0;
+static NSTimeInterval gDateLyricsEarlyLineLight = 0.0; // how much earlier than that its light starts
 static NSTimeInterval gDateLyricsEarlyLineNextTrigger = -1.0;
 static NSInteger gDateLyricsEarlyLineTrackId = 0;
 static void DateLyricsClearEarlyLinePreview(void) {
@@ -1156,18 +1435,36 @@ static void DateLyricsClearEarlyLinePreview(void) {
     gDateLyricsEarlyLineTrackId = 0;
 }
 static void DateLyricsScheduleTicker(void);
-static void DateLyricsLogCacheStats(void);
 static void DateLyricsCancelPauseHideTimer(void);
 static void DateLyricsSchedulePauseHideTimer(void);
 static void DateLyricsRequestNowPlayingInfo(void);
 static void DateLyricsRequestAODRefresh(NSString *reason);
-static void DateLyricsScheduleAODRefreshRetry(double nextBoundary, double elapsed, double rate);
+static CSProminentSubtitleDateView *DateLyricsFindAncestorDateView(UIView *view);
+static NSDictionary *DateLyricsCurrentRenderablePayload(void);
+
+// ios draws the always-on pictures ahead of time and shows each one at its moment. it asks us
+// when the lyric changes and then has every picture drawn for its own date.
+static BOOL gDateLyricsAODAsked = NO;               // ios has asked for our times at least once
+static BOOL gDateLyricsAODServed = NO;              // it has them since the display dimmed this time
+static NSTimeInterval gDateLyricsAODBegan = 0;
+static NSTimeInterval gDateLyricsAODEntry = 0.7;    // how long our way into always-on may take
+static BOOL gDateLyricsFrameActive = NO;            // the labels show such a picture, not the live line
+static NSDictionary *gDateLyricsFramePayload = nil;
+static NSMutableArray<NSDictionary *> *gDateLyricsAODTable = nil; // the times ios has: {date, elapsed}
+static NSDictionary *gDateLyricsAODStamp = nil;     // what they were worked out from
+static NSTimeInterval gDateLyricsAODHandoffEnd = 0; // until then the fill into always-on is running
+static BOOL gDateLyricsAODDrawnInHandoff = NO;
+static BOOL gDateLyricsAODRedrawSeen = NO;         // ios has redrawn the screen since it was locked
+static BOOL DateLyricsAODNative(void);
+static void DateLyricsCheckAODTimes(void);
+static NSArray *DateLyricsAODDates(NSDateInterval *interval, BOOL startOver);
+static BOOL DateLyricsDrawAODFrame(NSDate *date);
+static void DateLyricsAskForNewAODPictures(NSString *reason);
 static void DateLyricsClearFrozenMarquee(_UIAnimatingLabel *label);
 
 static NSTimeInterval DateLyricsMonotonicTime(void) {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e9;
 }
-
 
 
 static NSTimeInterval DateLyricsCurrentRenderElapsed(void) {
@@ -1188,19 +1485,6 @@ static NSTimeInterval DateLyricsCurrentRenderElapsed(void) {
 }
 
 
-
-static BOOL DateLyricsAODTailMatchesCurrentLine(void) {
-    return gDateLyricsAODTailLine && [gDateLyricsAODTailLine isEqual:gDateLyricsCurrentPayload[@"lineId"]] &&
-        gDateLyricsAODTailTrack == [gDateLyricsLocalAnchor[@"trackId"] integerValue];
-}
-static void DateLyricsUpdateAODTailMode(BOOL awake, BOOL alwaysOn) {
-    if (!awake) { gDateLyricsAODTailLine = nil; gDateLyricsAODTailTrack = 0; }
-    else if (alwaysOn && !gDateLyricsAlwaysOnDisplay) {
-        gDateLyricsAODTailLine = gDateLyricsMarqueeEnabled && !gDateLyricsSplitLongLines ? gDateLyricsCurrentPayload[@"lineId"] : nil;
-        gDateLyricsAODTailTrack = [gDateLyricsLocalAnchor[@"trackId"] integerValue];
-    }
-}
-
 static void DateLyricsSuspendPauseHideTimer(void) {
     if (gDateLyricsPauseHideTimer) {
         dispatch_source_cancel(gDateLyricsPauseHideTimer);
@@ -1212,6 +1496,14 @@ static void DateLyricsCancelPauseHideTimer(void) {
     DateLyricsSuspendPauseHideTimer();
     gDateLyricsPauseHideDeadline = 0.0;
 }
+
+// while a finger drags the player's bar the lyric follows it. ios moves the song only after the
+// finger lifts, so until then our clock is a pretend one that stands still.
+static BOOL gDateLyricsScrubbing = NO;
+static NSDictionary *gDateLyricsScrubReal = nil;         // ios's own clock, until it has moved as well
+static NSTimeInterval gDateLyricsScrubSettleUntil = 0.0; // after lifting: how long ios may take
+static NSUInteger gDateLyricsScrubGeneration = 0;
+static BOOL DateLyricsScrubRestore(void);
 
 static void DateLyricsSchedulePauseHideTimer(void) {
     NSDictionary *payload = gDateLyricsCurrentPayload;
@@ -1228,10 +1520,11 @@ static void DateLyricsSchedulePauseHideTimer(void) {
 
     NSTimeInterval now = DateLyricsMonotonicTime();
     if (gDateLyricsPauseHideDeadline <= 0.0)
-        gDateLyricsPauseHideDeadline = now + MAX(0.0, gDateLyricsPauseTimeout);
+        gDateLyricsPauseHideDeadline = now + gDateLyricsPauseTimeout;
     // remember expiry while asleep, but never wake the process to hide text on
-    // a black display. the resolver checks this same deadline on wake.
-    if (!DateLyricsRenderingActive()) return;
+    // a black display. the resolver checks this same deadline on wake. on always-on ios
+    // already has the picture without the lyric.
+    if (!DateLyricsRenderingActive() || DateLyricsAODNative()) return;
     NSTimeInterval delay = MAX(0.0, gDateLyricsPauseHideDeadline - now);
     if (delay <= 0.0) {
         gDateLyricsCurrentPayload = nil;
@@ -1277,6 +1570,7 @@ static void DateLyricsCancelTicker(void) {
 static NSUInteger gDateLyricsLastPublishedGeneration = NSUIntegerMax;
 static BOOL gDateLyricsLastPublishedHadAnchor = NO;
 static void DateLyricsPublishNowPlayingState(void) {
+    if (gDateLyricsScrubbing) return;
     NSDictionary *anchor = gDateLyricsLocalAnchor;
     BOOL hasAnchor = anchor != nil;
     if (hasAnchor == gDateLyricsLastPublishedHadAnchor &&
@@ -1305,24 +1599,46 @@ static void DateLyricsPublishNowPlayingState(void) {
     });
 }
 
+// after a pause or a late report the clock may run slightly ahead, so that sung words never go
+// back. nothing else corrects that, so give the lead back at 5% of the playing time.
+static void DateLyricsReleaseClockLead(void) {
+    NSDictionary *anchor = gDateLyricsLocalAnchor;
+    double lead = [anchor[@"slip"] doubleValue], rate = [anchor[@"rate"] doubleValue];
+    if (lead <= 0.0 || rate <= 0.0) return;
+    NSTimeInterval now = DateLyricsMonotonicTime();
+    double back = MIN(lead, MAX(0.0, now - [anchor[@"slipAt"] doubleValue]) * rate * 0.05);
+    if (back <= 0.0) return;
+    NSMutableDictionary *next = [anchor mutableCopy];
+    next[@"elapsed"] = @([anchor[@"elapsed"] doubleValue] - back);
+    next[@"slip"] = @(lead - back);
+    next[@"slipAt"] = @(now);
+    gDateLyricsLocalAnchor = [next copy];
+}
+
 static void DateLyricsScheduleTicker(void) {
+    DateLyricsReleaseClockLead();
     // metadata updates still drive the settings preview while an app is open.
     // this bridge is generation-deduplicated and never needs a hidden-view timer.
     if (gDateLyricsScreenIsOn) DateLyricsPublishNowPlayingState();
     if (!DateLyricsRenderingActive()) {
         DateLyricsCancelTicker();
         DateLyricsSuspendPauseHideTimer();
-        // preserve the pause deadline without an off-screen timer.
-        if (!gDateLyricsEnabled || !gDateLyricsCurrentScore || !gDateLyricsLocalAnchor ||
+        // preserve the pause deadline without an off-screen timer. the lyrics of a song that
+        // changed in the dark are not loaded yet, but its pause counts all the same.
+        if (!gDateLyricsEnabled || !gDateLyricsLocalAnchor ||
             [gDateLyricsLocalAnchor[@"rate"] floatValue] > 0.0f) DateLyricsCancelPauseHideTimer();
-        else DateLyricsSchedulePauseHideTimer();
+        else if (gDateLyricsPauseHideDeadline <= 0.0)
+            gDateLyricsPauseHideDeadline = DateLyricsMonotonicTime() + gDateLyricsPauseTimeout;
         return;
     }
+    DateLyricsCheckAODTimes();
     DateLyricsRequestScoreLoad();
 
     if (!gDateLyricsEnabled || !gDateLyricsCurrentScore || !gDateLyricsLocalAnchor) {
         DateLyricsCancelTicker();
-        DateLyricsCancelPauseHideTimer();
+        if (gDateLyricsEnabled && gDateLyricsLocalAnchor && [gDateLyricsLocalAnchor[@"rate"] floatValue] <= 0.0f)
+            DateLyricsSuspendPauseHideTimer();
+        else DateLyricsCancelPauseHideTimer();
         return;
     }
 
@@ -1399,12 +1715,15 @@ static void DateLyricsScheduleTicker(void) {
             NSDictionary *displayed = gDateLyricsCurrentPayload;
             NSTimeInterval lineBegin = [displayed[@"lineBegin"] doubleValue];
             if (displayed[@"lineId"] && lineBegin > rawCurrentElapsed &&
-                (lineBegin - rawCurrentElapsed) <= 0.35) {
-                NSMutableDictionary *held = [displayed mutableCopy];
+                (lineBegin - rawCurrentElapsed) <= 1.25) {
+                // asked for again, because always-on leaves out the words.
+                NSInteger cursor = gDateLyricsResolverCursor;
+                NSDictionary *line = DateLyricsResolvePayload(gDateLyricsCurrentScore, lineBegin + 0.001, &cursor, NULL, NULL, YES);
+                NSMutableDictionary *held = [([line[@"lineId"] isEqual:displayed[@"lineId"]] ? line : displayed) mutableCopy];
                 for (NSString *k in @[@"loc",@"len",@"bgLoc",@"bgLen",@"focusLoc",@"focusLen",
                                       @"focusBgLoc",@"focusBgLen",@"completedLoc",@"completedLen",
                                       @"progressLoc",@"progressLen",@"progressBegin",@"progressEnd",
-                                      @"progressSegments",@"completedRanges"]) {
+                                      @"progressSegments",@"completedRanges",@"sweep",@"units"]) {
                     [held removeObjectForKey:k];
                 }
                 held[@"progressActive"] = @NO;
@@ -1413,6 +1732,7 @@ static void DateLyricsScheduleTicker(void) {
                 gDateLyricsEarlyLinePayload = [held copy];
                 gDateLyricsEarlyLineBegin = lineBegin;
                 gDateLyricsEarlyLineNextTrigger = lineBegin;
+                gDateLyricsEarlyLineLight = 0.0;
                 gDateLyricsEarlyLineTrackId = trackId;
             }
         }
@@ -1422,28 +1742,34 @@ static void DateLyricsScheduleTicker(void) {
     NSTimeInterval nextLineTrigger = -1.0;
     NSDictionary *payload = nil;
     BOOL usingEarlyLine = NO;
+    NSTimeInterval lineLead = 0.0;
 
     // hold the previewed line until its real timestamp.  without this small
     // state machine, the next scheduled word tick would resolve against the
-    // actual clock and briefly snap back to the previous line during the
-    // 50 ms lead window.
-    if (gDateLyricsEarlyLinePayload && gDateLyricsEarlyLineTrackId == trackId &&
-        gDateLyricsEarlyLineBegin > currentElapsed && rate > 0.0f && !isExplicitSeek) {
+    // actual clock and briefly snap back to the previous line until then.
+    NSTimeInterval resolveAt = currentElapsed;
+    BOOL earlyLine = gDateLyricsEarlyLinePayload && gDateLyricsEarlyLineTrackId == trackId && !isExplicitSeek;
+    // always-on shows it like any other line.
+    if (earlyLine && !gDateLyricsAlwaysOnDisplay && gDateLyricsEarlyLineBegin - gDateLyricsEarlyLineLight > currentElapsed) {
         payload = gDateLyricsEarlyLinePayload;
         nextTrigger = gDateLyricsEarlyLineNextTrigger;
         usingEarlyLine = YES;
     } else {
         if (gDateLyricsEarlyLinePayload && currentElapsed >= gDateLyricsEarlyLineBegin) {
             DateLyricsClearEarlyLinePreview();
+        } else if (earlyLine) {
+            resolveAt = gDateLyricsEarlyLineBegin; // its light is on its way, the line itself is not due yet
         }
 
-        payload = DateLyricsResolvePayload(gDateLyricsCurrentScore, currentElapsed,
+        gDateLyricsLineAhead = resolveAt - currentElapsed;
+        payload = DateLyricsResolvePayload(gDateLyricsCurrentScore, resolveAt,
                                            &gDateLyricsResolverCursor, &nextTrigger, &nextLineTrigger, NO);
+        gDateLyricsLineAhead = 0.0;
 
-        // only advance a *line* early.  syllable/word highlights continue to
-        // resolve against the real elapsed time, so the 50 ms lead cannot make
-        // the karaoke highlight itself run ahead of the source score.
-        NSTimeInterval leadWindow = rate * kDateLyricsLineTransitionLead;
+        // only the line comes early, its words do not.
+        double pause = 0.0;
+        lineLead = nextLineTrigger > resolveAt ? DateLyricsLeadForNextLine(gDateLyricsResolverCursor, nextLineTrigger, &pause) : 0.0;
+        NSTimeInterval leadWindow = lineLead;
         if (DateLyricsTransitionsAvailable() && rate > 0.0f && !isExplicitSeek && !movedBackwardBySeek &&
             nextLineTrigger > currentElapsed &&
             (nextLineTrigger - currentElapsed) <= leadWindow + 0.002) {
@@ -1462,7 +1788,7 @@ static void DateLyricsScheduleTicker(void) {
                 // word highlighting on the real clock.  the preview therefore
                 // enters as an upcoming/dim line and the first syllable is
                 // applied by the normal tick at the exact timestamp.
-                if ([earlyPayload[@"timed"] boolValue]) {
+                if ([earlyPayload[@"wordTimed"] boolValue]) {
                     [earlyPayload removeObjectForKey:@"loc"];
                     [earlyPayload removeObjectForKey:@"len"];
                     [earlyPayload removeObjectForKey:@"bgLoc"];
@@ -1479,65 +1805,68 @@ static void DateLyricsScheduleTicker(void) {
                     [earlyPayload removeObjectForKey:@"progressEnd"];
                     [earlyPayload removeObjectForKey:@"progressSegments"];
                     [earlyPayload removeObjectForKey:@"completedRanges"];
+                    [earlyPayload removeObjectForKey:@"sweep"];
+                    [earlyPayload removeObjectForKey:@"units"];
                     earlyPayload[@"progressActive"] = @NO;
                     earlyPayload[@"started"] = @NO;
                     earlyPayload[@"finished"] = @NO;
                 }
                 gDateLyricsEarlyLinePayload = [earlyPayload copy];
-                gDateLyricsEarlyLineBegin = nextLineTrigger;
+                gDateLyricsEarlyLineBegin = gDateLyricsLineGapBegin = nextLineTrigger;
+                gDateLyricsLineGap = pause;
                 // always wake at the true boundary. resolving the preview 1 ms
                 // into the line can already consume a first syllable whose
                 // begin time equals line.begin; scheduling its reported next
                 // trigger would then skip straight to syllable two.
-                gDateLyricsEarlyLineNextTrigger = nextLineTrigger;
+                gDateLyricsEarlyLineLight = previewCursor >= 0 && previewCursor < (NSInteger)gDateLyricsCurrentScore.lines.count
+                    ? DateLyricsSungLead(DateLyricsGetFilteredLine(gDateLyricsCurrentScore.lines[previewCursor])) : 0.0;
+                gDateLyricsEarlyLineNextTrigger = nextLineTrigger - gDateLyricsEarlyLineLight;
                 gDateLyricsEarlyLineTrackId = trackId;
                 gDateLyricsResolverCursor = previewCursor;
                 payload = gDateLyricsEarlyLinePayload;
                 nextTrigger = gDateLyricsEarlyLineNextTrigger;
                 usingEarlyLine = YES;
-                DateLyricsDebugLog(@"[Ticker] starting line %.3f %.0fms early (actual=%.3f)",
-                                   nextLineTrigger, kDateLyricsLineTransitionLead * 1000.0, currentElapsed);
             }
         }
     }
 
-    DateLyricsDebugLog(@"[Ticker] elapsed=%.2f text='%@' range=[%@, %@] nextTrigger=%.3f nextLine=%.3f early=%d",
-                       currentElapsed, payload[@"text"] ?: @"", payload[@"loc"], payload[@"len"],
-                       nextTrigger, nextLineTrigger, usingEarlyLine);
 
     if (rate <= 0.0f && gDateLyricsPauseHideDeadline > 0.0 &&
         DateLyricsMonotonicTime() >= gDateLyricsPauseHideDeadline) payload = nil;
+    payload = DateLyricsWithSmallLine(gDateLyricsCurrentScore, payload, usingEarlyLine ? gDateLyricsEarlyLineBegin + 0.001 : resolveAt, currentElapsed, &nextTrigger);
     BOOL payloadChanged = ![gDateLyricsCurrentPayload isEqual:payload];
-    if (payloadChanged ||
+    if (payloadChanged && !trackChanged && !scoreChanged && !movedBackwardBySeek && !anchorChanged && !gDateLyricsAlwaysOnDisplay &&
+        DateLyricsSameMainLine(gDateLyricsCurrentPayload, payload)) {
+        // the main line goes on by itself.
+        gDateLyricsCurrentPayload = [payload copy];
+        for (_UIAnimatingLabel *label in DateLyricsAttachedDateLabels()) DateLyricsUpdateSmallLine(label);
+    } else if (payloadChanged ||
         trackChanged ||
         scoreChanged ||
         movedBackwardBySeek ||
-        (anchorChanged && (DateLyricsProgressiveFillAvailable() || gDateLyricsActiveMarqueeCount > 0))) {
+        (anchorChanged && (DateLyricsProgressiveFillAvailable() || gDateLyricsActiveMarqueeCount > 0 || payload[@"break"]))) {
         gDateLyricsCurrentPayload = [payload copy];
-        if (!DateLyricsAODTailMatchesCurrentLine()) gDateLyricsAODTailLine = nil;
         gDateLyricsRenderGeneration++;
         DateLyricsApplyCurrentLineToAllCoverSheets();
-        DateLyricsLogCacheStats();
         if (gDateLyricsAlwaysOnDisplay && payloadChanged &&
             [gDateLyricsBacklightEnvironment respondsToSelector:@selector(invalidateContentForReason:)]) {
             // ask the native aod scheduler for a new snapshot only when the
             // displayed line changes. never hold a continuous-render assertion.
             DateLyricsRequestAODRefresh(@"line changed");
-            DateLyricsScheduleAODRefreshRetry(nextTrigger, currentElapsed, rate);
         }
     }
 
     if (rate <= 0.0f) {
         DateLyricsCancelTicker();
-        DateLyricsSchedulePauseHideTimer();
-        DateLyricsDebugLog(@"[Ticker] paused at %.2f", currentElapsed);
+        if (!gDateLyricsScrubbing) DateLyricsSchedulePauseHideTimer();
         return;
     }
 
     DateLyricsCancelPauseHideTimer();
 
-    // a completed score has no future edge. anchors/score notifications restart us.
-    if (nextTrigger < 0.0) {
+    // a completed score has no future edge. anchors/score notifications restart us. on always-on
+    // ios knows when every line starts, so nothing has to wake up for the next one.
+    if (nextTrigger < 0.0 || DateLyricsAODNative()) {
         DateLyricsCancelTicker();
         return;
     }
@@ -1545,14 +1874,11 @@ static void DateLyricsScheduleTicker(void) {
     NSTimeInterval delay = 100.0;
     if (nextTrigger >= 0.0) {
         delay = MAX(0.0, (nextTrigger - currentElapsed) / rate);
-        // when the next trigger is the actual beginning of a new line, fire
-        // the ticker 50 ms early so the transition animation has a little time
-        // to settle before the source timestamp.  do not advance word/syllable
-        // triggers, and do not subtract the lead twice while a preview is held.
-        if (DateLyricsTransitionsAvailable() && !usingEarlyLine && nextLineTrigger >= 0.0 &&
-            fabs(nextTrigger - nextLineTrigger) < 0.001 &&
-            delay > kDateLyricsLineTransitionLead) {
-            delay -= kDateLyricsLineTransitionLead;
+        // the next line may have to come in before the next word of this one ends.
+        if (DateLyricsTransitionsAvailable() && !usingEarlyLine && lineLead > 0.0) {
+            NSTimeInterval untilLine = (nextLineTrigger - lineLead - currentElapsed) / rate;
+            if (untilLine > 0.0) delay = MIN(delay, untilLine);
+            else if (isExplicitSeek) delay = 0.0; // it should be on its way already
         }
     }
     if (!isfinite(delay)) { DateLyricsCancelTicker(); return; }
@@ -1561,7 +1887,6 @@ static void DateLyricsScheduleTicker(void) {
     if (!gDateLyricsTicker) {
         gDateLyricsTicker = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         NSUInteger generation = ++gDateLyricsTickerGeneration;
-        gDateLyricsTickerCreates++;
         dispatch_source_set_event_handler(gDateLyricsTicker, ^{
             // ignore events queued by a source cancelled on pause/detach. an anchor can
             // also rearm this source before an old event runs; honour the new deadline.
@@ -1573,7 +1898,6 @@ static void DateLyricsScheduleTicker(void) {
                     DISPATCH_TIME_FOREVER, 0);
                 return;
             }
-            gDateLyricsTickerFires++;
             DateLyricsScheduleTicker();
         });
         // arm before resuming the initially suspended source.
@@ -1583,7 +1907,6 @@ static void DateLyricsScheduleTicker(void) {
         dispatch_resume(gDateLyricsTicker);
         return;
     }
-    gDateLyricsTickerRearms++;
     gDateLyricsTickerDeadline = DateLyricsMonotonicTime() + delay;
     dispatch_source_set_timer(gDateLyricsTicker,
                               dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
@@ -1593,124 +1916,19 @@ static void DateLyricsScheduleTicker(void) {
 static void DateLyricsUpdateWidgetDateView(UIView *widgetSlot);
 static _UIAnimatingLabel *DateLyricsFindAnimatingLabel(UIView *view);
 
-typedef NS_ENUM(NSUInteger, DateLyricsCacheInvalidationReason) {
-    DateLyricsCacheInvalidationReasonInitialAttach,
-    DateLyricsCacheInvalidationReasonStockRestore,
-    DateLyricsCacheInvalidationReasonTransitionCompletion,
-    DateLyricsCacheInvalidationReasonExternalContentChanged,
-};
-
-static NSUInteger gDateLyricsCacheHits = 0;
-static NSUInteger gDateLyricsCacheMisses = 0;
-static NSUInteger gDateLyricsCacheForced = 0;
-
-static NSUInteger gDateLyricsCacheLayoutApplies = 0;
-
-static NSUInteger gDateLyricsCacheReasonInitialAttach = 0;
-static NSUInteger gDateLyricsCacheReasonStockRestore = 0;
-static NSUInteger gDateLyricsCacheReasonTransitionCompletion = 0;
-static NSUInteger gDateLyricsCacheReasonExternal = 0;
-
-// the render-cache accounting above is diagnostic only.  it exists to answer
-// "who keeps throwing the cache away", so it has to be readable from the log;
-// see datelyricslogcachestats, which the ticker drains on a 5 s throttle.
-static NSUInteger gDateLyricsAODRefreshSequence = 0;
-// always-on specifiers can use distantpast as a marker, not a clock frame date.
-// keep both timestamps: the requested specifier and the environment's currently
-// staged presentation can differ while ios renders cached future frames.
-static NSString *DateLyricsAODDateDescription(id value) {
-    if (![value isKindOfClass:NSDate.class]) return @"missing";
-    NSDate *date = value;
-    if ([date compare:NSDate.distantPast] != NSOrderedDescending) return @"distant-past-marker";
-    if ([date compare:NSDate.distantFuture] != NSOrderedAscending) return @"distant-future-marker";
-    double wall = date.timeIntervalSince1970;
-    if (!isfinite(wall)) return @"invalid";
-    return [NSString stringWithFormat:@"unix:%.3f,minute:%.0f", wall, floor(wall / 60.0)];
-}
-
+// only for systems that never ask for our times. it throws away every picture ios has prepared,
+// the clock included, so doing it for each line makes the time jump.
 static void DateLyricsRequestAODRefresh(NSString *reason) {
-    if (!gDateLyricsAODEnabled || !DateLyricsRenderingActive() || !gDateLyricsAlwaysOnDisplay || ![gDateLyricsBacklightEnvironment respondsToSelector:@selector(invalidateContentForReason:)]) return;
-    NSUInteger sequence = ++gDateLyricsAODRefreshSequence;
-    DateLyricsDebugLog(@"[AOD:REQUEST] seq=%lu reason=%@ track=%@ line=%@ elapsed=%.3f wall=%@ presentation=%@", (unsigned long)sequence, reason,
-        gDateLyricsLocalAnchor[@"trackId"] ?: @0, gDateLyricsCurrentPayload[@"lineId"] ?: @"-", DateLyricsCurrentRenderElapsed(),
-        DateLyricsAODDateDescription(NSDate.date), DateLyricsAODDateDescription(
-            [gDateLyricsBacklightEnvironment respondsToSelector:@selector(presentationDate)] ? gDateLyricsBacklightEnvironment.presentationDate : nil));
+    // the first question can take a few seconds. until then the display still shows the live label.
+    if (gDateLyricsAODAsked || DateLyricsMonotonicTime() - gDateLyricsAODBegan < 8.0 || !gDateLyricsAODEnabled || !DateLyricsRenderingActive() || !gDateLyricsAlwaysOnDisplay || ![gDateLyricsBacklightEnvironment respondsToSelector:@selector(invalidateContentForReason:)]) return;
     [gDateLyricsBacklightEnvironment invalidateContentForReason:[@"DateLyrics " stringByAppendingString:reason]];
 }
 
-static void DateLyricsScheduleAODRefreshRetry(double nextBoundary, double elapsed, double rate) {
-    if (!gDateLyricsAODRefreshRetry || !gDateLyricsAODEnabled || !gDateLyricsAlwaysOnDisplay ||
-        !DateLyricsRenderingActive() || !gDateLyricsEnabled || !gDateLyricsCurrentPayload ||
-        rate <= 0 || nextBoundary <= elapsed) return;
-    double remaining = (nextBoundary - elapsed) / rate;
-    // target 10% of the visible line interval, not 10% after attaching midway.
-    NSNumber *beginValue = gDateLyricsCurrentPayload[@"lineBegin"];
-    double begin = [beginValue isKindOfClass:NSNumber.class] ? beginValue.doubleValue : elapsed;
-    if (!isfinite(begin) || begin > elapsed) begin = elapsed;
-    double retryElapsed = begin + (nextBoundary - begin) * 0.10;
-    double delay = (retryElapsed - elapsed) / rate;
-    if (delay < 0.01) return;
-    // drop delayed callbacks in the final tenth, before the next line arrives.
-    NSTimeInterval deadline = DateLyricsMonotonicTime() + remaining * 0.9;
-    NSUInteger anchorGeneration = gDateLyricsAnchorGeneration;
-    NSUInteger renderGeneration = gDateLyricsRenderGeneration;
-    NSUInteger modeGeneration = gDateLyricsDisplayModeRequestGeneration;
-    NSNumber *track = gDateLyricsLocalAnchor[@"trackId"];
-    id line = gDateLyricsCurrentPayload[@"lineId"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!gDateLyricsAODRefreshRetry || !gDateLyricsAODEnabled || !gDateLyricsAlwaysOnDisplay ||
-            !DateLyricsRenderingActive() || !gDateLyricsEnabled ||
-            DateLyricsMonotonicTime() >= deadline || DateLyricsCurrentRenderElapsed() >= nextBoundary ||
-            [gDateLyricsLocalAnchor[@"rate"] doubleValue] <= 0 ||
-            anchorGeneration != gDateLyricsAnchorGeneration || renderGeneration != gDateLyricsRenderGeneration ||
-            modeGeneration != gDateLyricsDisplayModeRequestGeneration ||
-            ![track isEqual:gDateLyricsLocalAnchor[@"trackId"]] || ![line isEqual:gDateLyricsCurrentPayload[@"lineId"]]) return;
-        DateLyricsRequestAODRefresh(@"line retry");
-    });
-}
-
-static void DateLyricsLogAODRender(id environment, NSString *event, id specifier) {
-    if (!gDateLyricsDebugLogging) return;
-    NSDate *date = nil;
-    if ([specifier respondsToSelector:@selector(date)]) date = [specifier performSelector:@selector(date)];
-    NSDate *presentation = nil;
-    if ([environment respondsToSelector:@selector(presentationDate)])
-        presentation = [environment performSelector:@selector(presentationDate)];
-    DateLyricsDebugLog(@"[AOD:RENDER] event=%@ seq=%lu aod=%d wall=%@ requested=%@ presentation=%@ line=%@ elapsed=%.3f specifier=%@",
-        event, (unsigned long)gDateLyricsAODRefreshSequence, gDateLyricsAlwaysOnDisplay,
-        DateLyricsAODDateDescription(NSDate.date), DateLyricsAODDateDescription(date), DateLyricsAODDateDescription(presentation),
-        gDateLyricsCurrentPayload[@"lineId"] ?: @"-", DateLyricsCurrentRenderElapsed(), specifier ? NSStringFromClass([specifier class]) : @"-");
-}
-
-static void DateLyricsLogCacheStats(void) {
-    if (!gDateLyricsDebugLogging) return;
-    static NSTimeInterval lastLogged = 0.0;
-    NSTimeInterval now = DateLyricsMonotonicTime();
-    if (lastLogged > 0.0 && (now - lastLogged) < 5.0) return;
-    lastLogged = now;
-
-    NSUInteger total = gDateLyricsCacheHits + gDateLyricsCacheMisses;
-    DateLyricsDebugLog(@"[CACHE] stats hits=%lu misses=%lu hitRate=%.1f%% layoutApplies=%lu "
-                        "forced=%lu (attach=%lu stockRestore=%lu transition=%lu external=%lu)",
-        (unsigned long)gDateLyricsCacheHits,
-        (unsigned long)gDateLyricsCacheMisses,
-        total ? (gDateLyricsCacheHits * 100.0 / (double)total) : 0.0,
-        (unsigned long)gDateLyricsCacheLayoutApplies,
-        (unsigned long)gDateLyricsCacheForced,
-        (unsigned long)gDateLyricsCacheReasonInitialAttach,
-        (unsigned long)gDateLyricsCacheReasonStockRestore,
-        (unsigned long)gDateLyricsCacheReasonTransitionCompletion,
-        (unsigned long)gDateLyricsCacheReasonExternal);
-    DateLyricsDebugLog(@"[PERF] ticker creates=%lu rearms=%lu fires=%lu suitability scans=%lu hits=%lu",
-        (unsigned long)gDateLyricsTickerCreates, (unsigned long)gDateLyricsTickerRearms,
-        (unsigned long)gDateLyricsTickerFires, (unsigned long)gDateLyricsSuitabilityScans,
-        (unsigned long)gDateLyricsSuitabilityCacheHits);
-}
-
-static BOOL DateLyricsForceApplyDateLabel(_UIAnimatingLabel *label, DateLyricsCacheInvalidationReason reason);
+static BOOL DateLyricsForceApplyDateLabel(_UIAnimatingLabel *label);
 static BOOL DateLyricsApplyDateLabel(_UIAnimatingLabel *label);
+static void DateLyricsRemoveSmallLine(UILabel *label, BOOL moves);
 static void DateLyricsRestoreSystemDateLabel(_UIAnimatingLabel *label);
-static void DateLyricsInvalidateLabelRenderCache(_UIAnimatingLabel *label, DateLyricsCacheInvalidationReason reason);
+static void DateLyricsInvalidateLabelRenderCache(_UIAnimatingLabel *label);
 static BOOL DateLyricsHasRenderableLyricPayload(void);
 static const void *kDateLyricsForcedWidgetDateVisibleKey = &kDateLyricsForcedWidgetDateVisibleKey;
 static const void *kDateLyricsOriginalHiddenKey = &kDateLyricsOriginalHiddenKey;
@@ -1736,11 +1954,11 @@ static const void *kDateLyricsTransitionGenerationKey = &kDateLyricsTransitionGe
 static const void *kDateLyricsOriginalClipsToBoundsKey = &kDateLyricsOriginalClipsToBoundsKey;
 static const void *kDateLyricsOriginalFontKey = &kDateLyricsOriginalFontKey;
 static const void *kDateLyricsOriginalTextColorKey = &kDateLyricsOriginalTextColorKey;
+static const void *kDateLyricsAdlibLineKey = &kDateLyricsAdlibLineKey; // the label shows an ad-lib, which is dimmer
 static const void *kDateLyricsOriginalNumberOfLinesKey = &kDateLyricsOriginalNumberOfLinesKey;
 static const void *kDateLyricsOriginalAdjustsFontSizeKey = &kDateLyricsOriginalAdjustsFontSizeKey;
 
 static const void *kDateLyricsOriginalLineBreakModeKey = &kDateLyricsOriginalLineBreakModeKey;
-static const void *kDateLyricsOriginalTextAlignmentKey = &kDateLyricsOriginalTextAlignmentKey;
 static const void *kDateLyricsOriginalAttributedTextKey = &kDateLyricsOriginalAttributedTextKey;
 static const void *kDateLyricsOriginalTextKey = &kDateLyricsOriginalTextKey;
 // set once on the specific label we drive, so the _uianimatinglabel setter hooks
@@ -1757,15 +1975,18 @@ static const void *kDateLyricsCachedWidgetHostKey = &kDateLyricsCachedWidgetHost
 static const void *kDateLyricsSplitPlanKey = &kDateLyricsSplitPlanKey;
 // latched (grow-only) wrap width for the label. see datelyricssplitavailablewidth.
 static const void *kDateLyricsSplitWidthKey = &kDateLyricsSplitWidthKey;
+static const void *kDateLyricsSplitWindowWidthKey = &kDateLyricsSplitWindowWidthKey;
+static const void *kDateLyricsOriginalMinimumScaleKey = &kDateLyricsOriginalMinimumScaleKey;
 // frame the label is pinned to for the duration of a line transition.
 static const void *kDateLyricsFrozenFrameKey = &kDateLyricsFrozenFrameKey;
 static const void *kDateLyricsGlyphCacheKey = &kDateLyricsGlyphCacheKey;
 static const void *kDateLyricsProgressSlotPoolKey = &kDateLyricsProgressSlotPoolKey;
+static const void *kDateLyricsBreakPictureKey = &kDateLyricsBreakPictureKey;
+static const void *kDateLyricsSmallLineKey = &kDateLyricsSmallLineKey;
 static const void *kDateLyricsProgressFrozenKey = &kDateLyricsProgressFrozenKey;
 static const void *kDateLyricsDisplayMorphKey = &kDateLyricsDisplayMorphKey;
 static const void *kDateLyricsMarqueeWakeRejoinKey = &kDateLyricsMarqueeWakeRejoinKey;
 
-static const void *kDateLyricsMarqueeFrozenSettledXKey = &kDateLyricsMarqueeFrozenSettledXKey;
 static const void *kDateLyricsMarqueeFrozenSettledPhaseKey = &kDateLyricsMarqueeFrozenSettledPhaseKey;
 // static copy of the outgoing line. keeping the real label live allows
 // syllable colours to update while the line transition is still running.
@@ -1774,100 +1995,11 @@ static const void *kDateLyricsOutgoingSnapshotKey = &kDateLyricsOutgoingSnapshot
 // updates. the latter must not replace an active lyric during wake/layout.
 static const void *kDateLyricsApplyingLyricContentKey = &kDateLyricsApplyingLyricContentKey;
 
-static CGFloat DateLyricsDebugLayerX(CALayer *layer) {
-    if (!layer) return NAN;
-    id value = [layer valueForKeyPath:@"transform.translation.x"];
-    return [value respondsToSelector:@selector(doubleValue)]
-        ? [value doubleValue] : NAN;
-}
-
-
-
-static void DateLyricsDebugMarqueeState(_UIAnimatingLabel *label,
-                                         NSString *event,
-                                         NSDictionary *payload) {
-    if (!gDateLyricsDebugLogging || !label) return;
-
-    payload = payload ?: gDateLyricsCurrentPayload;
-
-    UIView *container = objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey);
-    UIView *track = objc_getAssociatedObject(label, kDateLyricsMarqueeTrackKey);
-    if (!track) return;
-    CALayer *presentation = track.layer.presentationLayer;
-    CAAnimation *animation = [track.layer animationForKey:@"DateLyricsMarquee"];
-
-    DateLyricsDebugLog(
-        @"[ANIM:M] event=%@ gen=%lu line=%@ rate=%.2f elapsed=%.3f "
-         "lineBegin=%.3f lineEnd=%.3f frozen=%d active=%d count=%ld "
-         "viewport=%.1f trackW=%.1f modelX=%.2f presentationX=%.2f "
-         "animation=%@ duration=%.3f speed=%.2f offset=%.3f localNow=%.3f",
-        event ?: @"?",
-        (unsigned long)gDateLyricsAnchorGeneration,
-        payload[@"lineId"] ?: objc_getAssociatedObject(label, kDateLyricsMarqueeLineIdKey) ?: @"-",
-        [gDateLyricsLocalAnchor[@"rate"] doubleValue],
-        DateLyricsCurrentRenderElapsed(),
-        [payload[@"lineBegin"] doubleValue],
-        [payload[@"lineEnd"] doubleValue],
-        [objc_getAssociatedObject(label, kDateLyricsMarqueeFrozenKey) boolValue],
-        [objc_getAssociatedObject(label, kDateLyricsMarqueeActiveKey) boolValue],
-        (long)gDateLyricsActiveMarqueeCount,
-        CGRectGetWidth(container.bounds),
-        CGRectGetWidth(track.bounds),
-        DateLyricsDebugLayerX(track.layer),
-        DateLyricsDebugLayerX(presentation),
-        animation ? NSStringFromClass(animation.class) : @"none",
-        animation.duration,
-        animation.speed,
-        animation.timeOffset,
-        track ? [track.layer convertTime:CACurrentMediaTime() fromLayer:nil] : NAN
-    );
-}
-
 static const void *kDateLyricsMarqueeRunGenerationKey = &kDateLyricsMarqueeRunGenerationKey;
 
-static void DateLyricsScheduleMarqueeProbe(_UIAnimatingLabel *label,
-                                            UIView *track,
-                                            NSDictionary *payload,
-                                            NSTimeInterval delay,
-                                            NSString *event,
-                                            NSUInteger gen) {
-    if (!gDateLyricsDebugLogging || delay < 0.0) return;
-
-    __weak _UIAnimatingLabel *weakLabel = label;
-    __weak UIView *weakTrack = track;
-    NSDictionary *payloadCopy = [payload copy];
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        _UIAnimatingLabel *strongLabel = weakLabel;
-        UIView *strongTrack = weakTrack;
-        if (!strongLabel || !strongTrack) return;
-
-        BOOL stillCurrent =
-            objc_getAssociatedObject(strongLabel, kDateLyricsMarqueeTrackKey) == strongTrack;
-        NSUInteger currentGen = [objc_getAssociatedObject(strongLabel, kDateLyricsMarqueeRunGenerationKey) unsignedIntegerValue];
-        BOOL sameGen = currentGen == gen;
-        if (!sameGen) return;
-
-        DateLyricsDebugMarqueeState(
-            strongLabel,
-            [NSString stringWithFormat:@"probe-%@%@ sameGen=%d",
-             event, stillCurrent ? @"" : @" (orphaned)", sameGen],
-            payloadCopy
-        );
-    });
-}
-
 static const NSUInteger kDateLyricsMaxMemoryCacheEntries = 40;
-static const NSUInteger kDateLyricsMaxDiskCacheEntries = 100;
-
-typedef NS_ENUM(NSInteger, DateLyricsTransitionStyle) {
-    DateLyricsTransitionStyleFade = 0,
-    DateLyricsTransitionStyleSlideUp = 1,
-    DateLyricsTransitionStyleSlideDown = 2,
-    DateLyricsTransitionStylePush = 3,
-    DateLyricsTransitionStylePop = 4,
-};
+// apple's files need the internet to come back, so keep more of them. scores are rebuilt locally.
+static const NSUInteger kDateLyricsMaxAppleFiles = 500, kDateLyricsMaxScoreFiles = 100;
 
 static BOOL DateLyricsIsSpringBoardHost(void) {
     static BOOL isSpringBoard = NO;
@@ -1896,6 +2028,8 @@ static BOOL DateLyricsIsMusicHost(void) {
 static NSString *gDateLyricsStorefrontCountryCode = nil;
 static id gDateLyricsStorefrontController = nil;  // must outlive the async call
 
+static NSString *DateLyricsStorefront(void);
+static void DateLyricsProcessNowPlayingClient(MRNowPlayingPlayerClient *client);
 static void DateLyricsRefreshStorefront(void) {
     Class cls = NSClassFromString(@"SKCloudServiceController");
     if (!cls) return;
@@ -1904,10 +2038,17 @@ static void DateLyricsRefreshStorefront(void) {
         NSString *normalized = (code.length == 2) ? code.lowercaseString : nil;
         if (!normalized || !gLyricsQueue) return;
         dispatch_async(gLyricsQueue, ^{
-            if ([normalized isEqualToString:gDateLyricsStorefrontCountryCode]) return;
-            DateLyricsDebugLog(@"[Storefront] resolved %@ (was %@)", normalized, gDateLyricsStorefrontCountryCode ?: @"device region");
+            NSString *used = DateLyricsStorefront();
             gDateLyricsStorefrontCountryCode = normalized;
+            if ([normalized isEqualToString:used]) return;
             gLastHandledStoreID = 0;  // force a refetch on the right storefront
+            pthread_mutex_lock(&gLyricsCacheMutex);
+            [gUnsynchronizedLyricsIDs removeAllObjects]; // "not found" was about the other country
+            pthread_mutex_unlock(&gLyricsCacheMutex);
+            MRNowPlayingPlayerClient *client = gActivePlayerClient;
+            if (!client) return;
+            gDateLyricsSelectedStoreID = 0; // ignore the answer to a request already sent to the wrong one
+            DateLyricsProcessNowPlayingClient(client);
         });
     }];
 }
@@ -2002,14 +2143,12 @@ static NSRange DateLyricsRangeFromPayload(NSDictionary *payload, NSString *prefi
 }
 
 
-
 static void DateLyricsApplyCurrentLineToAllCoverSheets(void) {
     if (!DateLyricsRenderingActive()) return;
     if (gDateLyricsDateViews) {
         for (CSProminentSubtitleDateView *dateView in gDateLyricsDateViews) {
             if (![dateView isKindOfClass:UIView.class]) continue;
-            DateLyricsApplyDateLabel(DateLyricsFindAnimatingLabel(dateView));
-            [dateView setNeedsLayout];
+            if (DateLyricsApplyDateLabel(DateLyricsFindAnimatingLabel(dateView))) [dateView setNeedsLayout];
         }
     }
     if (gDateLyricsWidgetSlots) {
@@ -2021,9 +2160,17 @@ static void DateLyricsApplyCurrentLineToAllCoverSheets(void) {
 }
 
 
-
-
+static NSDictionary *DateLyricsAODPayload(double elapsed);
+static double DateLyricsAODNow(void);
 static NSDictionary *DateLyricsCurrentRenderablePayload(void) {
+    if (gDateLyricsFrameActive) return gDateLyricsFramePayload;
+    // while locking, until ios draws its first picture: already show what will be on it.
+    // without those pictures nobody would come for the next part, so the line is shown whole then.
+    if (gDateLyricsAlwaysOnDisplay && gDateLyricsCurrentPayload && !gDateLyricsCurrentPayload[@"break"] &&
+        (gDateLyricsAODAsked || DateLyricsMonotonicTime() - gDateLyricsAODBegan < 8.0)) {
+        NSDictionary *next = DateLyricsAODPayload(DateLyricsAODNow());
+        if (next[@"part"] && [next[@"lineId"] isEqual:gDateLyricsCurrentPayload[@"lineId"]]) return next;
+    }
     return gDateLyricsCurrentPayload;
 }
 
@@ -2039,9 +2186,24 @@ static UIColor *DateLyricsBaseTextColorForLabel(_UIAnimatingLabel *label) {
     if ([textColor respondsToSelector:@selector(resolvedColorWithTraitCollection:)]) {
         textColor = [textColor resolvedColorWithTraitCollection:label.traitCollection];
     }
+    if ([objc_getAssociatedObject(label, kDateLyricsAdlibLineKey) boolValue])
+        textColor = [textColor colorWithAlphaComponent:CGColorGetAlpha(textColor.CGColor) * DateLyricsAdlibAlpha];
     return textColor;
 }
 
+
+// the same letters in another colour. dim ones stay dim and clear ones clear.
+static NSAttributedString *DateLyricsRecolored(NSAttributedString *letters, UIColor *color) {
+    NSMutableAttributedString *result = [letters mutableCopy];
+    CGFloat full = CGColorGetAlpha(color.CGColor);
+    [letters enumerateAttribute:NSForegroundColorAttributeName inRange:NSMakeRange(0, letters.length) options:0
+                     usingBlock:^(UIColor *old, NSRange range, __unused BOOL *stop) {
+        CGFloat alpha = old ? CGColorGetAlpha(old.CGColor) : full;
+        BOOL dim = alpha < full - 0.01;
+        [result addAttribute:NSForegroundColorAttributeName value:dim ? [color colorWithAlphaComponent:alpha] : color range:range];
+    }];
+    return result;
+}
 
 static void DateLyricsApplyLabelContent(_UIAnimatingLabel *label, NSString *displayText, NSAttributedString *attrDisplayText, BOOL layoutNeeded) {
     if (![label isKindOfClass:UILabel.class]) return;
@@ -2101,6 +2263,8 @@ static NSArray<NSValue *> *DateLyricsBracketedRanges(NSString *text, BOOL includ
     NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
     for (NSUInteger index = 0; index < text.length; index++) {
         unichar character = [text characterAtIndex:index];
+        // chinese, japanese and korean lyrics write the same marks at full width.
+        if (character >= 0xFF08 && character <= 0xFF5D && strchr("()[]{}", character - 0xFEE0)) character -= 0xFEE0;
         if (character == '(' || character == '[' || (includeBraces && character == '{')) {
             [stack addObject:@(index)];
             continue;
@@ -2108,7 +2272,8 @@ static NSArray<NSValue *> *DateLyricsBracketedRanges(NSString *text, BOOL includ
         unichar opener = character == ')' ? '(' : character == ']' ? '[' : (includeBraces && character == '}') ? '{' : 0;
         if (opener == 0 || stack.count == 0) continue;
         NSUInteger start = stack.lastObject.unsignedIntegerValue;
-        if ([text characterAtIndex:start] != opener) {
+        unichar opened = [text characterAtIndex:start];
+        if (opened != opener && opened != opener + 0xFEE0) {
             [stack removeAllObjects];
             continue;
         }
@@ -2140,23 +2305,28 @@ static NSString *DateLyricsTextExcludingIndexes(NSString *text, NSRange range, N
     return result;
 }
 
+// the letters of the ad-libs of a line: background words and everything in brackets.
+static NSIndexSet *DateLyricsAdlibLetters(DateLyricsTimedLine *line, NSString **sourceOut) {
+    NSMutableString *source = [NSMutableString string];
+    NSMutableIndexSet *letters = [NSMutableIndexSet indexSet];
+    for (DateLyricsTimedWord *word in line.words) {
+        [source appendString:word.separatorBefore ?: @""];
+        if (word.isBackground) [letters addIndexesInRange:NSMakeRange(source.length, word.text.length)];
+        [source appendString:word.text ?: @""];
+    }
+    if (line.words.count == 0) [source appendString:line.text ?: @""];
+    for (NSValue *value in DateLyricsBracketedRanges(source, NO)) [letters addIndexesInRange:value.rangeValue];
+    if (sourceOut) *sourceOut = source;
+    return letters;
+}
+
 static DateLyricsTimedLine *DateLyricsComputeFilteredLine(DateLyricsTimedLine *origLine) {
     if (!origLine) return nil;
-    if (gDateLyricsShowAdlibs) return origLine;
+    if (gDateLyricsShowAdlibs || origLine.whole) return origLine;
 
-    NSMutableString *source = [NSMutableString string];
-    BOOL hasBackground = NO;
-    for (DateLyricsTimedWord *word in origLine.words) {
-        [source appendString:word.separatorBefore ?: @""];
-        [source appendString:word.text ?: @""];
-        hasBackground |= word.isBackground;
-    }
-    if (origLine.words.count == 0) [source appendString:origLine.text ?: @""];
-    NSMutableIndexSet *excluded = [NSMutableIndexSet indexSet];
-    for (NSValue *value in DateLyricsBracketedRanges(source, NO)) {
-        [excluded addIndexesInRange:value.rangeValue];
-    }
-    if (excluded.count == 0 && !hasBackground) return origLine;
+    NSString *source = nil;
+    NSIndexSet *excluded = DateLyricsAdlibLetters(origLine, &source);
+    if (excluded.count == 0) return origLine;
 
     DateLyricsTimedLine *filteredLine = [DateLyricsTimedLine new];
     filteredLine.begin = origLine.begin;
@@ -2214,18 +2384,13 @@ static DateLyricsTimedLine *DateLyricsComputeFilteredLine(DateLyricsTimedLine *o
 // selection visits it on every tick; changing showadlibs invalidates the cache.
 // store an identity flag instead of retaining the original line through itself.
 static DateLyricsTimedLine *DateLyricsGetFilteredLine(DateLyricsTimedLine *origLine) {
-    if (!origLine) return nil;
+    if (!origLine || (origLine.isBreak && !gDateLyricsBreakDots)) return nil;
     if (origLine.amlCachedFilteredValid && origLine.amlCachedFilteredAdlibs == gDateLyricsShowAdlibs) {
         return origLine.amlCachedFilteredReturnsOriginal ? origLine : origLine.amlCachedFiltered;
     }
 
     DateLyricsTimedLine *filtered = DateLyricsComputeFilteredLine(origLine);
     BOOL returnsOriginal = filtered == origLine;
-    if (!returnsOriginal) {
-        DateLyricsDebugLog(@"[Adlibs] filtered sourceWords=%lu keptWords=%lu sourceCharacters=%lu keptCharacters=%lu hidden=%d",
-            (unsigned long)origLine.words.count, (unsigned long)filtered.words.count,
-            (unsigned long)origLine.text.length, (unsigned long)filtered.text.length, filtered == nil);
-    }
     origLine.amlCachedFiltered = returnsOriginal ? nil : filtered;
     origLine.amlCachedFilteredReturnsOriginal = returnsOriginal;
     origLine.amlCachedFilteredAdlibs = gDateLyricsShowAdlibs;
@@ -2236,8 +2401,10 @@ static DateLyricsTimedLine *DateLyricsGetFilteredLine(DateLyricsTimedLine *origL
 static NSString *DateLyricsStripParentheses(NSString *text) {
     if (!text) return nil;
     if (gDateLyricsShowAdlibs) return text;
+    NSArray<NSValue *> *ranges = DateLyricsBracketedRanges(text, NO);
+    if (!ranges.count) return text; // every letter as it is, or the line would not be found again
     NSMutableString *stripped = [text mutableCopy];
-    for (NSValue *value in [DateLyricsBracketedRanges(text, NO) reverseObjectEnumerator]) {
+    for (NSValue *value in ranges.reverseObjectEnumerator) {
         [stripped deleteCharactersInRange:value.rangeValue];
     }
     [stripped setString:DateLyricsCollapseWhitespace(stripped)];
@@ -2245,8 +2412,9 @@ static NSString *DateLyricsStripParentheses(NSString *text) {
 }
 
 // latch a stable wrapping width: labels and date views shrink with their text.
-// only allow growth (such as rotation or a wider host) so short segments cannot
-// trigger repeated rewraps. a conservative width may split a line earlier.
+// only allow growth (such as a wider host) so short segments cannot trigger
+// repeated rewraps. a conservative width may split a line earlier. turning the
+// phone starts over, because the sideways date slot is much narrower.
 static CGFloat DateLyricsSplitAvailableWidth(UILabel *label) {
     CGFloat screenWidth = [UIScreen mainScreen].bounds.size.width;
 
@@ -2268,6 +2436,11 @@ static CGFloat DateLyricsSplitAvailableWidth(UILabel *label) {
 
     if (measured > 1.0) {
         if (measured > screenWidth) measured = screenWidth;
+        CGFloat windowWidth = CGRectGetWidth(label.window.bounds);
+        if (windowWidth > 1.0 && fabs([objc_getAssociatedObject(label, kDateLyricsSplitWindowWidthKey) doubleValue] - windowWidth) > 0.5) {
+            objc_setAssociatedObject(label, kDateLyricsSplitWindowWidthKey, @(windowWidth), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(label, kDateLyricsSplitWidthKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        }
         NSNumber *latched = objc_getAssociatedObject(label, kDateLyricsSplitWidthKey);
         CGFloat width = latched ? (CGFloat)latched.doubleValue : 0.0;
         if (measured > width + 0.5) {
@@ -2284,57 +2457,58 @@ static CGFloat DateLyricsSplitAvailableWidth(UILabel *label) {
     return screenWidth - 60.0;
 }
 
+// every place where a line can be broken, and its end.
+static NSArray<NSNumber *> *DateLyricsLineBreaks(NSString *text) {
+    // break after the last space between two words, so an opening quote or bracket stays
+    // with its word. scripts without spaces break where the next word starts.
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSMutableArray<NSNumber *> *breaks = [NSMutableArray array];
+    __block NSUInteger previousEnd = NSNotFound;
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+                             options:NSStringEnumerationByWords
+                          usingBlock:^(__unused NSString *substring, NSRange substringRange, __unused NSRange enclosingRange, __unused BOOL *stop) {
+        if (previousEnd != NSNotFound) {
+            NSRange space = [text rangeOfCharacterFromSet:whitespace options:NSBackwardsSearch
+                range:NSMakeRange(previousEnd, substringRange.location - previousEnd)];
+            NSUInteger place = space.location == NSNotFound ? substringRange.location : NSMaxRange(space);
+            while (space.location == NSNotFound && place > previousEnd && [@"「『（【《〈〔［｛“‘([{" rangeOfString:[text substringWithRange:NSMakeRange(place - 1, 1)]].length) place--;
+            [breaks addObject:@(place)];
+        }
+        previousEnd = NSMaxRange(substringRange);
+    }];
+    [breaks addObject:@(text.length)];
+    return breaks;
+}
+
 // greedy word wrap. returns nil when the text fits on one line or cannot be split
 // (a single word wider than the available width).
 static NSArray<NSValue *> *DateLyricsComputeSegments(NSString *text, UIFont *font, CGFloat maxWidth) {
     if (DateLyricsMeasuredLineWidth(text, font) <= maxWidth) return nil;
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSArray<NSNumber *> *breaks = DateLyricsLineBreaks(text);
+    if (breaks.count < 2) return nil;
 
-    NSMutableArray<NSValue *> *wordRanges = [NSMutableArray array];
-    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
-                             options:NSStringEnumerationByWords
-                          usingBlock:^(__unused NSString *substring, NSRange substringRange, __unused NSRange enclosingRange, __unused BOOL *stop) {
-        [wordRanges addObject:[NSValue valueWithRange:substringRange]];
-    }];
-    if (wordRanges.count < 2) return nil;
-
+    // measure up to each break, punctuation included, and keep the last one that fits.
     NSMutableArray<NSValue *> *segmentRanges = [NSMutableArray array];
-    NSUInteger segmentStart = 0;
-    BOOL hasWordsInCurrentLine = NO;
-
-    for (NSValue *value in wordRanges) {
-        NSRange wordRange = value.rangeValue;
-        if (!hasWordsInCurrentLine) {
-            hasWordsInCurrentLine = YES;
-            continue;
-        }
-
-        NSUInteger candidateEnd = NSMaxRange(wordRange);
-        NSString *candidateLine = [text substringWithRange:NSMakeRange(segmentStart, candidateEnd - segmentStart)];
-        if (DateLyricsMeasuredLineWidth(candidateLine, font) <= maxWidth) {
-            continue;
-        }
-
-        NSUInteger breakLocation = wordRange.location;
-        NSString *committedLine = [text substringWithRange:NSMakeRange(segmentStart, breakLocation - segmentStart)];
-        if (DateLyricsMeasuredLineWidth(committedLine, font) > maxWidth) {
-            return nil;
-        }
-
-        [segmentRanges addObject:[NSValue valueWithRange:NSMakeRange(segmentStart, breakLocation - segmentStart)]];
-        segmentStart = breakLocation;
-        hasWordsInCurrentLine = YES;
+    NSUInteger segmentStart = 0, lastFit = 0;
+    for (NSNumber *value in breaks) {
+        NSUInteger end = value.unsignedIntegerValue;
+        NSString *candidate = [text substringWithRange:NSMakeRange(segmentStart, end - segmentStart)];
+        if (DateLyricsMeasuredLineWidth(candidate, font) <= maxWidth) { lastFit = end; continue; }
+        if (lastFit <= segmentStart) return nil;
+        [segmentRanges addObject:[NSValue valueWithRange:NSMakeRange(segmentStart, lastFit - segmentStart)]];
+        segmentStart = lastFit;
+        candidate = [text substringWithRange:NSMakeRange(segmentStart, end - segmentStart)];
+        if (DateLyricsMeasuredLineWidth(candidate, font) > maxWidth) return nil;
+        lastFit = end;
     }
-
-    NSString *finalLine = [text substringFromIndex:segmentStart];
-    if (DateLyricsMeasuredLineWidth(finalLine, font) > maxWidth) return nil;
     [segmentRanges addObject:[NSValue valueWithRange:NSMakeRange(segmentStart, text.length - segmentStart)]];
     if (segmentRanges.count < 2) return nil;
 
     // segments break at the *start* of the next word, so every one but the last
     // carries a trailing space ("break down the door like a "), which throws the
     // centring off by a space width. only the length shrinks, never the location,
-    // so highlight offsets — measured from range.location — are unaffected.
-    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    // so highlight offsets, measured from range.location, are unaffected.
     NSMutableArray<NSValue *> *trimmed = [NSMutableArray arrayWithCapacity:segmentRanges.count];
     for (NSValue *value in segmentRanges) {
         NSRange range = value.rangeValue;
@@ -2349,7 +2523,7 @@ static NSArray<NSValue *> *DateLyricsComputeSegments(NSString *text, UIFont *fon
 }
 
 static NSDictionary *DateLyricsSplitPayloadForLabel(NSDictionary *payload, UILabel *label, UIFont *baseFont) {
-    if (gDateLyricsAlwaysOnDisplay || !gDateLyricsSplitLongLines) return nil;
+    if (gDateLyricsAlwaysOnDisplay || !(gDateLyricsSplitLongLines || [payload[@"small"] boolValue])) return nil;
     // artificial segments follow syllable focus. a line-synced-only score has
     // no word focus to choose the active segment, so keep it as one line and
     // let uilabel scale down to the configured minimum, then truncate its tail.
@@ -2363,6 +2537,7 @@ static NSDictionary *DateLyricsSplitPayloadForLabel(NSDictionary *payload, UILab
 
     CGFloat maxWidth = DateLyricsSplitAvailableWidth(label);
     if (maxWidth <= 1.0) return nil;
+    if ([payload[@"small"] boolValue]) maxWidth /= DateLyricsAdlibShrink; // its letters are made that much larger
 
     id lineId = payload[@"lineId"];
     NSString *fontKey = [NSString stringWithFormat:@"%@|%.2f", measureFont.fontName, measureFont.pointSize];
@@ -2390,8 +2565,6 @@ static NSDictionary *DateLyricsSplitPayloadForLabel(NSDictionary *payload, UILab
         plan.segments = DateLyricsComputeSegments(text, measureFont, maxWidth);
         plan.lastIndex = 0;
         objc_setAssociatedObject(label, kDateLyricsSplitPlanKey, plan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        DateLyricsDebugLog(@"PLAN w=%.1f segs=%lu font=%@ text='%@'",
-                           maxWidth, (unsigned long)plan.segments.count, fontKey, text);
     }
 
     // segments == nil is a cached "this line does not need splitting", so we do not
@@ -2494,11 +2667,23 @@ static NSDictionary *DateLyricsSplitPayloadForLabel(NSDictionary *payload, UILab
             NSRange sourceRange = NSMakeRange([entry[@"loc"] unsignedIntegerValue], [entry[@"len"] unsignedIntegerValue]);
             NSRange intersection = NSIntersectionRange(targetRange, sourceRange);
             if (intersection.length > 0) {
-                [remapped addObject:@{@"loc": @(intersection.location - targetRange.location),
-                                      @"len": @(intersection.length)}];
+                NSMutableDictionary *mapped = [entry mutableCopy];
+                mapped[@"loc"] = @(intersection.location - targetRange.location);
+                mapped[@"len"] = @(intersection.length);
+                [remapped addObject:mapped];
             }
         }
         splitPayload[@"completedRanges"] = remapped;
+    }
+
+    NSDictionary *sweep = payload[@"sweep"];
+    if (sweep) {
+        NSRange intersection = NSIntersectionRange(targetRange, NSMakeRange([sweep[@"loc"] unsignedIntegerValue], [sweep[@"len"] unsignedIntegerValue]));
+        NSMutableDictionary *mapped = [sweep mutableCopy];
+        mapped[@"loc"] = @(intersection.location - targetRange.location);
+        mapped[@"len"] = @(intersection.length);
+        splitPayload[@"sweep"] = intersection.length > 0 ? mapped : nil;
+        splitPayload[@"units"] = DateLyricsSungUnitsInRange(payload[@"units"], targetRange);
     }
 
     NSArray *progressSegments = payload[@"progressSegments"];
@@ -2523,9 +2708,10 @@ static NSDictionary *DateLyricsSplitPayloadForLabel(NSDictionary *payload, UILab
 static NSDictionary *DateLyricsPayloadByApplyingLowercaseSafely(NSDictionary *payload) {
     NSString *text = payload[@"text"];
     if (![text isKindOfClass:NSString.class]) return payload;
-    NSString *lowercase = text.lowercaseString;
+    // the turkish dotted capital i turns into two characters, which would move every
+    // highlight range after it. a plain i keeps the length.
+    NSString *lowercase = [text stringByReplacingOccurrencesOfString:@"\u0130" withString:@"i"].lowercaseString;
     if ([lowercase isEqualToString:text] || lowercase.length != text.length) {
-        if (lowercase.length != text.length) DateLyricsDebugLog(@"[Render] Skipping lowercase because length changed");
         return payload;
     }
     NSMutableDictionary *result = [payload mutableCopy];
@@ -2539,16 +2725,61 @@ static NSDictionary *DateLyricsPayloadByApplyingLowercaseSafely(NSDictionary *pa
 @property (nonatomic, copy) NSString *lane;
 @property (nonatomic, assign) NSUInteger laneIndex;
 @property (nonatomic, copy) NSString *segmentIdentity;
+@property (nonatomic, copy) NSString *litText;
+@property (nonatomic, assign) NSRange litRange;
+@property (nonatomic, strong) UIColor *litColor;
 @property (nonatomic, weak) UIView *renderTarget;
 @property (nonatomic, assign) BOOL inUse;
+@property (nonatomic, strong) DateLyricsSungLine *sungLine; // the overlay is plain colour then, seen through its letters
 @end
 
 @implementation DateLyricsProgressOverlaySlot
 @end
 
+// while the letters of a line move on their own, the label's own ones are clear.
+static const void *kDateLyricsHiddenLettersKey = &kDateLyricsHiddenLettersKey;
+static const void *kDateLyricsSungLineIdKey = &kDateLyricsSungLineIdKey;
+static NSAttributedString *DateLyricsClearText(NSString *text);
+
+static BOOL DateLyricsLettersAreHidden(UILabel *label) {
+    NSAttributedString *real = objc_getAssociatedObject(label, kDateLyricsHiddenLettersKey), *now = real ? label.attributedText : nil;
+    if (!now.length || ![now.string isEqualToString:real.string]) return NO;
+    UIColor *color = [now attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
+    return color && CGColorGetAlpha(color.CGColor) < 0.01;
+}
+
+static NSAttributedString *DateLyricsLetters(UILabel *label) {
+    return DateLyricsLettersAreHidden(label) ? objc_getAssociatedObject(label, kDateLyricsHiddenLettersKey) : label.attributedText;
+}
+
+static void DateLyricsSetLetters(UILabel *label, NSAttributedString *letters) {
+    id wasApplying = objc_getAssociatedObject(label, kDateLyricsApplyingLyricContentKey);
+    objc_setAssociatedObject(label, kDateLyricsApplyingLyricContentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    label.attributedText = letters;
+    objc_setAssociatedObject(label, kDateLyricsApplyingLyricContentKey, wasApplying, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void DateLyricsHideLetters(UILabel *label) {
+    if (DateLyricsLettersAreHidden(label) || !label.attributedText.length) return;
+    NSAttributedString *real = [label.attributedText copy];
+    NSMutableAttributedString *clear = [real mutableCopy];
+    [clear addAttribute:NSForegroundColorAttributeName value:UIColor.clearColor range:NSMakeRange(0, clear.length)];
+    objc_setAssociatedObject(label, kDateLyricsHiddenLettersKey, real, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DateLyricsSetLetters(label, clear);
+}
+
+static void DateLyricsShowLetters(UILabel *label) {
+    if (DateLyricsLettersAreHidden(label)) DateLyricsSetLetters(label, objc_getAssociatedObject(label, kDateLyricsHiddenLettersKey));
+    objc_setAssociatedObject(label, kDateLyricsHiddenLettersKey, nil, OBJC_ASSOCIATION_ASSIGN);
+}
+
+static DateLyricsSungLine *DateLyricsSungLineForLabel(UILabel *owner) {
+    for (DateLyricsProgressOverlaySlot *slot in objc_getAssociatedObject(owner, kDateLyricsProgressSlotPoolKey))
+        if (slot.sungLine) return slot.sungLine;
+    return nil;
+}
+
 static void DateLyricsRemoveProgressOverlay(UILabel *label) {
-    // only the slot pool owns progressive overlays. legacy single-overlay and
-    // dictionary stores are never populated by this renderer.
     id pool = objc_getAssociatedObject(label, kDateLyricsProgressSlotPoolKey);
     if ([pool isKindOfClass:NSArray.class]) {
         for (id item in pool) {
@@ -2556,6 +2787,11 @@ static void DateLyricsRemoveProgressOverlay(UILabel *label) {
             DateLyricsProgressOverlaySlot *slot = item;
             CAGradientLayer *mask = slot.maskLayer;
             UILabel *overlay = slot.overlayLabel;
+            if (slot.sungLine) {
+                [slot.sungLine removeFromSuperview];
+                slot.sungLine = nil;
+                if ([slot.renderTarget isKindOfClass:UILabel.class]) DateLyricsShowLetters((UILabel *)slot.renderTarget);
+            }
             if ([mask isKindOfClass:CAGradientLayer.class]) [mask removeAllAnimations];
             if ([overlay isKindOfClass:UIView.class]) {
                 [overlay.layer removeAllAnimations];
@@ -2640,6 +2876,11 @@ static CGRect DateLyricsProgressGlyphRect(NSString *text, UIFont *font, NSRange 
 
 
 static void DateLyricsHideProgressOverlays(UILabel *ownerLabel) {
+    if (DateLyricsSungLineForLabel(ownerLabel)) {
+        DateLyricsRemoveProgressOverlay(ownerLabel);
+        objc_setAssociatedObject(ownerLabel, kDateLyricsSungLineIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        return;
+    }
     NSMutableArray<DateLyricsProgressOverlaySlot *> *pool = objc_getAssociatedObject(ownerLabel, kDateLyricsProgressSlotPoolKey);
     for (DateLyricsProgressOverlaySlot *slot in pool) {
         slot.inUse = NO;
@@ -2647,10 +2888,326 @@ static void DateLyricsHideProgressOverlays(UILabel *ownerLabel) {
     }
 }
 
+#pragma mark - breaks that follow the music
+
+static NSHashTable<CALayer *> *gDateLyricsBreakPictures = nil;
+static BOOL gDateLyricsMusicWanted = NO;      // the player was asked to tell how loud the song is
+static BOOL gDateLyricsMusicChecking = NO;
+static BOOL gDateLyricsMusicSilent = NO;
+static NSTimeInterval gDateLyricsMusicHeardAt = 0;
+
+// only a picture that moves on a lit lock screen needs to know.
+static BOOL DateLyricsMusicIsNeeded(void) {
+    if (!gDateLyricsEnabled || !DateLyricsRenderingActive() || gDateLyricsAlwaysOnDisplay || gDateLyricsScrubbing ||
+        [gDateLyricsLocalAnchor[@"rate"] doubleValue] <= 0.0) return NO;
+    for (CALayer *picture in gDateLyricsBreakPictures)
+        if (picture.superlayer && [[picture valueForKey:@"dlEars"] count] && ([[picture valueForKey:@"dlPlaying"] integerValue] & 3) == 1) return YES;
+    return NO;
+}
+
+static void DateLyricsTellMusicWanted(BOOL wanted) {
+    static int token = NOTIFY_TOKEN_INVALID;
+    if (token == NOTIFY_TOKEN_INVALID && notify_register_check(kDateLyricsMusicWantedNotification, &token) != NOTIFY_STATUS_OK) return;
+    notify_set_state(token, wanted);
+    notify_post(kDateLyricsMusicWantedNotification);
+}
+
+// no word for a moment, or a long silence, as with a speaker the phone cannot listen in on:
+// the picture moves by itself again.
+static void DateLyricsCheckMusic(void) {
+    gDateLyricsMusicChecking = NO;
+    if (!gDateLyricsMusicWanted) return;
+    double patience = gDateLyricsMusicSilent ? 3.0 : 0.5, left = gDateLyricsMusicHeardAt + patience - DateLyricsMonotonicTime();
+    BOOL heard = NO;
+    for (CALayer *picture in gDateLyricsBreakPictures) {
+        if (![picture valueForKey:@"dlHeard"]) continue;
+        if (left <= 0) DateLyricsBreakUnhear(picture, 0.6);
+        else heard = YES;
+    }
+    if (!heard) return;
+    gDateLyricsMusicChecking = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((left + 0.05) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DateLyricsCheckMusic(); });
+}
+
+static void DateLyricsUpdateMusic(void) {
+    BOOL needed = DateLyricsMusicIsNeeded();
+    if (needed == gDateLyricsMusicWanted) return;
+    gDateLyricsMusicWanted = needed;
+    DateLyricsTellMusicWanted(needed);
+    if (!needed) return;
+    // a picture that was held by a pause goes on from there, if the music does.
+    gDateLyricsMusicHeardAt = DateLyricsMonotonicTime();
+    gDateLyricsMusicSilent = NO;
+    if (!gDateLyricsMusicChecking) DateLyricsCheckMusic();
+}
+
+static void DateLyricsMusicReceived(uint64_t message) {
+    if (!gDateLyricsMusicWanted) return;
+    if (!DateLyricsMusicIsNeeded()) { DateLyricsUpdateMusic(); return; }
+    NSTimeInterval now = DateLyricsMonotonicTime(), since = now - gDateLyricsMusicHeardAt;
+    gDateLyricsMusicHeardAt = now;
+    gDateLyricsMusicSilent = message == 0;
+    float levels[DateLyricsMusicCount];
+    DateLyricsMusicUnpack(message, levels);
+    // each step lasts about as long as it takes until the next word comes.
+    double takes = MIN(0.12, MAX(0.05, since * 1.1));
+    for (CALayer *picture in gDateLyricsBreakPictures)
+        if (picture.superlayer) DateLyricsBreakHear(picture, levels, DateLyricsMusicCount, takes);
+    if (!gDateLyricsMusicChecking) DateLyricsCheckMusic();
+}
+
+static void DateLyricsRemoveBreakPicture(UILabel *label) {
+    CALayer *picture = objc_getAssociatedObject(label, kDateLyricsBreakPictureKey);
+    if (!picture) return;
+    [picture removeFromSuperlayer];
+    [gDateLyricsBreakPictures removeObject:picture];
+    objc_setAssociatedObject(label, kDateLyricsBreakPictureKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    DateLyricsUpdateMusic();
+}
+
+static NSAttributedString *DateLyricsClearText(NSString *text) {
+    return [[NSAttributedString alloc] initWithString:text ?: @"" attributes:@{NSForegroundColorAttributeName: UIColor.clearColor}];
+}
+
+static void DateLyricsPlaceBreakPicture(UILabel *label) {
+    CALayer *picture = objc_getAssociatedObject(label, kDateLyricsBreakPictureKey);
+    if (!picture) return;
+    CGFloat width = CGRectGetWidth(label.bounds), room = MAX(0, width - CGRectGetWidth(picture.bounds)) / 2;
+    // sideways, ios puts the date at the edge.
+    BOOL toLeft = label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat side = label.textAlignment == NSTextAlignmentCenter ? 0 :
+        label.textAlignment == NSTextAlignmentLeft ? -1 : label.textAlignment == NSTextAlignmentRight ? 1 : toLeft ? 1 : -1;
+    DateLyricsBreakPlace(picture, CGPointMake(width / 2 + side * room, CGRectGetMidY(label.bounds)), width);
+}
+
+// the picture stands where the words would. their own letters are clear during a break.
+static void DateLyricsShowBreakPicture(UILabel *label, NSDictionary *payload, UIFont *font, UIColor *color) {
+    CALayer *picture = objc_getAssociatedObject(label, kDateLyricsBreakPictureKey);
+    if (!picture) {
+        picture = [CALayer layer];
+        [label.layer addSublayer:picture];
+        objc_setAssociatedObject(label, kDateLyricsBreakPictureKey, picture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!gDateLyricsBreakPictures) gDateLyricsBreakPictures = [NSHashTable weakObjectsHashTable];
+        [gDateLyricsBreakPictures addObject:picture];
+    }
+    double begin = [payload[@"lineBegin"] doubleValue], length = MAX(1.0, [payload[@"lineEnd"] doubleValue] - begin);
+    DateLyricsBreakBuild(picture, gDateLyricsBreakStyle, font.pointSize, color, length);
+    DateLyricsPlaceBreakPicture(label);
+
+    double elapsed = DateLyricsCurrentRenderElapsed() - begin;
+    if (gDateLyricsAlwaysOnDisplay) {
+        // still, one third further each time. a picture for later says itself which third it is.
+        double third = length / DateLyricsBreakDots;
+        double from = payload[@"part"] ? [payload[@"part"] doubleValue] - begin : floor(MIN(MAX(elapsed / third, 0.0), DateLyricsBreakDots - 1.0)) * third;
+        // without ios asking for pictures nothing comes after this one, so it is a full one.
+        // at the first lock its question may still be on the way.
+        BOOL more = gDateLyricsAODAsked || DateLyricsMonotonicTime() - gDateLyricsAODBegan < 8.0;
+        double still = more ? from + third : length;
+        if (DateLyricsBreakIsLanding(picture, still)) return;
+        // locking: slow down into the still picture, before ios draws its own.
+        if ([picture valueForKey:@"dlPlaying"] && !gDateLyricsFrameActive) DateLyricsBreakLand(picture, still, gDateLyricsAODEntry * 0.9);
+        else {
+            // a break that began on always-on also starts moving slowly when the phone wakes.
+            if (![picture valueForKey:@"dlRest"]) [picture setValue:@0 forKey:@"dlRest"];
+            DateLyricsBreakPose(picture, still, YES);
+        }
+        DateLyricsUpdateMusic();
+        return;
+    }
+    BOOL calm = UIAccessibilityIsReduceMotionEnabled() || NSProcessInfo.processInfo.lowPowerModeEnabled;
+    double rate = MAX(0.0, [gDateLyricsLocalAnchor[@"rate"] doubleValue]);
+    if ([picture valueForKey:@"dlRest"]) DateLyricsBreakRise(picture, elapsed, rate, calm, 0.6);
+    else DateLyricsBreakPlay(picture, elapsed, rate, calm, NO);
+    DateLyricsUpdateMusic();
+}
+
+
+#pragma mark - the small line
+
+static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILabel *renderTargetLabel,
+                                            NSDictionary *payload, NSString *text, UIFont *font, UIColor *textColor,
+                                            BOOL progressiveEligible);
+static BOOL DateLyricsTextIsRightToLeft(NSString *text);
+
+static const CGFloat kDateLyricsAODSmallest = 0.55; // how small a long line may get on always-on
+
+@interface DateLyricsSmallLine : UILabel
+@property (nonatomic, copy) NSDictionary *payload;
+@property (nonatomic, strong) NSString *lineId;
+@property (nonatomic, strong) NSString *above; // the main line when it was last drawn
+@property (nonatomic, strong) NSAttributedString *letters;
+@property (nonatomic, strong) UIFont *mainFont;
+@property (nonatomic, strong) UIColor *color;
+@property (nonatomic, assign) NSUInteger generation;
+@property (nonatomic, assign) BOOL still; // drawn for always-on
+@end
+@implementation DateLyricsSmallLine
+@end
+
+static NSTimeInterval gDateLyricsCoverSheetSince = 0.0;
+
+/// a lock screen that just appeared shows everything where it belongs at once, unless the main line moves as well.
+static BOOL DateLyricsSmallLineMoves(UILabel *label) {
+    BOOL settled = DateLyricsMonotonicTime() - gDateLyricsCoverSheetSince >= 0.6 || [objc_getAssociatedObject(label, kDateLyricsAnimatingTransitionKey) boolValue];
+    return label.window && settled && !gDateLyricsDisplayWakeInProgress && gDateLyricsScreenIsOn && DateLyricsTransitionsAvailable() && !gDateLyricsFrameActive && UIView.areAnimationsEnabled;
+}
+
+static CGFloat DateLyricsWholePixels(CGFloat value) {
+    CGFloat scale = MAX(1.0, UIScreen.mainScreen.scale);
+    return round(value * scale) / scale;
+}
+
+// the clock is right under the date, so everything in the date's place goes up a little and gets smaller to make
+// room. that is around the edge the text is aligned to.
+static void DateLyricsRoomForSmallLine(UILabel *label, UIView *home, CGFloat lineHeight, BOOL moves) {
+    CGRect place = CGRectMake(label.center.x - CGRectGetWidth(label.bounds) / 2.0, label.center.y, CGRectGetWidth(label.bounds), 0.0);
+    CGFloat edge = label.textAlignment == NSTextAlignmentLeft ? CGRectGetMinX(place) : label.textAlignment == NSTextAlignmentRight ? CGRectGetMaxX(place) : CGRectGetMidX(place);
+    BOOL small = lineHeight > 0.0;
+    DateLyricsMakeRoom(home.layer, CGPointMake(edge, label.center.y), small ? DateLyricsWholePixels(lineHeight * DateLyricsAdlibLift) : 0.0, small ? DateLyricsAdlibShrink : 1.0, moves);
+}
+
+// it goes with its main line, if that leaves too.
+static void DateLyricsDropSmallLine(DateLyricsSmallLine *line, BOOL moves, BOOL alone) {
+    void (^gone)(BOOL) = ^(__unused BOOL finished) {
+        DateLyricsRemoveProgressOverlay(line);
+        [line removeFromSuperview];
+    };
+    if (!moves || !line.window) { gone(YES); return; }
+    DateLyricsSmallLineLeaves(line, alone, line.mainFont.lineHeight, gone);
+}
+
+static NSString *DateLyricsMainLineOfLabel(UILabel *label) {
+    return [objc_getAssociatedObject(label, @selector(previousLineId)) description] ?: @"";
+}
+
+/// the ad-lib goes on while the main line changes.
+static BOOL DateLyricsSmallLineStays(UILabel *label) {
+    DateLyricsSmallLine *line = objc_getAssociatedObject(label, kDateLyricsSmallLineKey);
+    return line.superview && [line.lineId isEqual:DateLyricsCurrentRenderablePayload()[@"smallLine"][@"lineId"]];
+}
+
+static void DateLyricsRemoveSmallLine(UILabel *label, BOOL moves) {
+    DateLyricsSmallLine *line = objc_getAssociatedObject(label, kDateLyricsSmallLineKey);
+    if (!line) return;
+    objc_setAssociatedObject(label, kDateLyricsSmallLineKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    DateLyricsRoomForSmallLine(label, line.superview, 0.0, moves);
+    DateLyricsDropSmallLine(line, moves, [line.above isEqual:DateLyricsMainLineOfLabel(label)]);
+}
+
+/// the date's place is hidden for a widget next, so the small line has to leave together with the main one.
+static UIView *DateLyricsSmallLineLeavesWith(UILabel *label, UIView *leaving) {
+    DateLyricsSmallLine *line = objc_getAssociatedObject(label, kDateLyricsSmallLineKey);
+    UIView *home = line.superview;
+    if (!home) return leaving;
+    UIView *both = [UIView new];
+    both.userInteractionEnabled = NO;
+    both.layer.anchorPoint = home.layer.anchorPoint;
+    both.bounds = home.bounds;
+    both.frame = home.bounds;
+    both.layer.sublayerTransform = home.layer.sublayerTransform;
+    objc_setAssociatedObject(label, kDateLyricsSmallLineKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    DateLyricsRoomForSmallLine(label, home, 0.0, NO);
+    [both addSubview:leaving];
+    [both addSubview:line];
+    return both;
+}
+
+// right under the main line, wherever ios puts that. it keeps its own size while the place gets smaller.
+static void DateLyricsPlaceSmallLine(UILabel *label, DateLyricsSmallLine *line, BOOL moves) {
+    UIFont *font = line.font, *mainFont = line.mainFont;
+    CGFloat width = CGRectGetWidth(label.bounds), wide = width / DateLyricsAdlibShrink, side = (wide - width) / 2.0;
+    CGRect bounds = CGRectMake(0.0, 0.0, wide, ceil(font.lineHeight));
+    CGPoint center = CGPointMake(label.center.x + (label.textAlignment == NSTextAlignmentLeft ? side : label.textAlignment == NSTextAlignmentRight ? -side : 0.0),
+                                 label.center.y + mainFont.lineHeight * DateLyricsAdlibBelow / DateLyricsAdlibShrink + font.lineHeight / 2.0);
+    if (!CGRectEqualToRect(line.bounds, bounds)) line.bounds = bounds;
+    if (!CGPointEqualToPoint(line.center, center)) line.center = center;
+    DateLyricsRoomForSmallLine(label, line.superview, mainFont.lineHeight, moves);
+}
+
+static void DateLyricsUpdateSmallLine(_UIAnimatingLabel *label) {
+    DateLyricsSmallLine *line = objc_getAssociatedObject(label, kDateLyricsSmallLineKey);
+    BOOL showing = gDateLyricsEnabled && DateLyricsRenderingActive() && [objc_getAssociatedObject(label, kDateLyricsLabelShowingLyricKey) boolValue];
+    NSDictionary *payload = showing ? DateLyricsCurrentRenderablePayload()[@"smallLine"] : nil;
+    UIView *home = label.superview;
+    CGFloat width = CGRectGetWidth(label.bounds);
+    BOOL moves = DateLyricsSmallLineMoves(label), still = gDateLyricsAlwaysOnDisplay;
+    // during a change the main line may still be on its way to the newest one. it asks again when it is there,
+    // and only an ad-lib that is there already goes on by itself until then.
+    NSString *mainId = DateLyricsMainLineOfLabel(label), *wantedId = [DateLyricsCurrentRenderablePayload()[@"lineId"] description], *lineId = payload[@"lineId"];
+    BOOL same = line && line.superview == home && [line.lineId isEqual:lineId];
+    if (showing && moves && !same && mainId.length && wantedId && ![mainId isEqualToString:wantedId] && ![mainId hasPrefix:[wantedId stringByAppendingString:@"#"]]) return;
+    if (!payload || !home || width < 1.0) { DateLyricsRemoveSmallLine(label, moves); return; }
+
+    UIFont *mainFont = DateLyricsConfiguredFontForLabel(label);
+    UIColor *color = DateLyricsBaseTextColorForLabel(label);
+    if (![objc_getAssociatedObject(label, kDateLyricsAdlibLineKey) boolValue])
+        color = [color colorWithAlphaComponent:CGColorGetAlpha(color.CGColor) * DateLyricsAdlibAlpha];
+    BOOL sameStyle = same && line.still == still && [line.mainFont isEqual:mainFont] && [line.color isEqual:color] &&
+        line.textAlignment == label.textAlignment && fabs(CGRectGetWidth(line.bounds) * DateLyricsAdlibShrink - width) < 0.5;
+    if (sameStyle && line.generation == gDateLyricsRenderGeneration && (line.payload == payload || [line.payload isEqual:payload])) {
+        line.above = mainId;
+        DateLyricsPlaceSmallLine(label, line, moves);
+        return;
+    }
+
+    BOOL comes = !same;
+    if (comes) {
+        if (line) DateLyricsDropSmallLine(line, moves && line.superview == home, [line.above isEqual:mainId]);
+        line = [DateLyricsSmallLine new];
+        line.lineId = lineId;
+        line.userInteractionEnabled = NO;
+        line.clipsToBounds = NO;
+        [home addSubview:line];
+        objc_setAssociatedObject(label, kDateLyricsSmallLineKey, line, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSDictionary *shown = gDateLyricsForceLowercase ? DateLyricsPayloadByApplyingLowercaseSafely(payload) : payload;
+    UIFont *font = [mainFont fontWithSize:mainFont.pointSize * DateLyricsAdlibSize / DateLyricsAdlibShrink];
+    CGFloat wide = DateLyricsMeasuredLineWidth(shown[@"text"], font) + 1.0, room = width / DateLyricsAdlibShrink;
+    if (wide > room) font = [font fontWithSize:font.pointSize * MAX(0.8, room / wide)];
+    // still too long: in parts, as with split long lines. always-on shows it whole in smaller letters.
+    shown = DateLyricsSplitPayloadForLabel(shown, line, font) ?: shown;
+    NSString *text = shown[@"text"];
+    BOOL timed = !still, fills = timed && !DateLyricsTextIsRightToLeft(text) &&
+        label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight;
+    NSMutableAttributedString *letters = [[NSMutableAttributedString alloc] initWithString:text attributes:@{NSFontAttributeName: font,
+        NSForegroundColorAttributeName: timed ? DateLyricsUnsungColor(color) : color}];
+    NSRange lit = NSMakeRange([shown[@"loc"] unsignedIntegerValue], [shown[@"len"] unsignedIntegerValue]);
+    if (timed && !fills && shown[@"loc"] && lit.length && NSMaxRange(lit) <= text.length) [letters addAttribute:NSForegroundColorAttributeName value:color range:lit];
+
+    BOOL otherLook = !comes && (line.still != still || ![line.letters.string isEqualToString:text]);
+    line.payload = payload;
+    line.above = mainId;
+    line.mainFont = mainFont;
+    line.color = color;
+    line.generation = gDateLyricsRenderGeneration;
+    line.still = still;
+    void (^draw)(void) = ^{
+        [UIView performWithoutAnimation:^{
+            if (![line.letters isEqualToAttributedString:letters] || line.textAlignment != label.textAlignment) {
+                DateLyricsRemoveProgressOverlay(line);
+                line.font = font;
+                line.textAlignment = label.textAlignment;
+                line.lineBreakMode = still ? NSLineBreakByTruncatingTail : NSLineBreakByClipping;
+                line.adjustsFontSizeToFitWidth = still;
+                line.minimumScaleFactor = still ? kDateLyricsAODSmallest : 0.0;
+                DateLyricsSetLetters(line, letters);
+                line.letters = letters;
+            }
+            DateLyricsPlaceSmallLine(label, line, moves);
+            DateLyricsUpdateProgressOverlay((_UIAnimatingLabel *)line, line, shown, text, font, color, fills && shown[@"sweep"] != nil);
+        }];
+    };
+    if (otherLook && line.window && !gDateLyricsFrameActive && UIView.areAnimationsEnabled)
+        [UIView transitionWithView:line duration:still ? gDateLyricsAODEntry : 0.3 options:UIViewAnimationOptionTransitionCrossDissolve animations:draw completion:nil];
+    else draw();
+    if (!comes || !moves) return;
+    DateLyricsSmallLineArrives(line);
+}
 
 // shared inertia constants: pause decelerates, resume accelerates, for the fill and the
 // marquee alike, so a transport change never reads as a hard edge on either.
 static const NSTimeInterval kDateLyricsPauseSettleDuration = 0.20;
+static const NSTimeInterval kDateLyricsScrubGlide = 0.10;
 static const NSTimeInterval kDateLyricsResumeRampDuration  = 0.18;
 
 // fraction of the remaining travel covered after fraction u of the remaining time when
@@ -2690,6 +3247,31 @@ static id DateLyricsAnimTag(CAAnimation *anim, NSString *key) {
     @try { return [anim valueForKey:key]; } @catch (__unused NSException *e) { return nil; }
 }
 
+// the nearest letter before or after a word, as a fraction of the line. the fill may fade
+// across the space around a word, but not dim or light its neighbours.
+static CGFloat DateLyricsNeighbourEdge(NSString *text, UIFont *font, NSRange range, BOOL after, UILabel *target, CGFloat width) {
+    NSCharacterSet *letters = NSCharacterSet.whitespaceAndNewlineCharacterSet.invertedSet;
+    NSRange side = after ? NSMakeRange(NSMaxRange(range), text.length - NSMaxRange(range)) : NSMakeRange(0, range.location);
+    NSRange letter = [text rangeOfCharacterFromSet:letters options:after ? 0 : NSBackwardsSearch range:side];
+    CGRect rect = DateLyricsProgressGlyphRect(text, font, letter, target);
+    if (CGRectIsEmpty(rect)) return after ? 1.0 : 0.0;
+    return MIN(1.0, MAX(0.0, (after ? CGRectGetMinX(rect) : CGRectGetMaxX(rect)) / width));
+}
+
+// gradient stops once the fill has travelled to `head`. the soft part trails the head and
+// stays between the end of the previous word (floor) and the start of the next (limit).
+static NSArray *DateLyricsSweepLocations(CGFloat head, CGFloat feather, CGFloat floor, CGFloat limit) {
+    CGFloat edge = MIN(limit, head);
+    return @[@0.0, @(MIN(edge, MAX(floor, head - feather))), @(edge), @1.0];
+}
+
+// one animation without a limit pulls the whole screen back to full speed, so the fill and the
+// scroll of a line both carry one. a slow, soft edge looks the same at 30.
+static void DateLyricsLimitFrameRate(CAAnimation *animation, CGFloat pointsPerSecond) {
+    BOOL fast = pointsPerSecond > 100.0 && !NSProcessInfo.processInfo.lowPowerModeEnabled;
+    animation.preferredFrameRateRange = fast ? CAFrameRateRangeMake(30, 60, 60) : CAFrameRateRangeMake(20, 60, 30);
+}
+
 static NSArray *DateLyricsShiftedLocations(NSArray *locations, CGFloat delta) {
     if (locations.count != 4) return locations;
     CGFloat edge = MIN(1.0, (CGFloat)[locations[2] doubleValue] + delta);
@@ -2705,7 +3287,8 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
         return;
     }
 
-    NSArray *segments = payload[@"progressSegments"];
+    NSDictionary *sweep = payload[@"sweep"];
+    NSArray *segments = sweep ? @[sweep] : payload[@"progressSegments"];
     if (![segments isKindOfClass:NSArray.class] || segments.count == 0) {
         NSNumber *loc = payload[@"progressLoc"], *len = payload[@"progressLen"];
         if (loc && len && [payload[@"progressActive"] boolValue]) {
@@ -2727,7 +3310,7 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
 
     // check if overlays belong to another superview (e.g., from old marquee)
     for (DateLyricsProgressOverlaySlot *slot in pool) {
-        if (slot.inUse && slot.overlayLabel.superview && slot.overlayLabel.superview != renderTargetLabel) {
+        if (slot.inUse && slot.overlayLabel.superview && slot.renderTarget != renderTargetLabel) {
             DateLyricsRemoveProgressOverlay(ownerLabel);
             pool = [NSMutableArray array];
             objc_setAssociatedObject(ownerLabel, kDateLyricsProgressSlotPoolKey, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2735,7 +3318,7 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
         }
     }
 
-    NSTimeInterval elapsed = DateLyricsCurrentRenderElapsed();
+    NSTimeInterval elapsed = DateLyricsCurrentRenderElapsed() + [payload[@"lead"] doubleValue];
     double rate = MAX(0.0, [gDateLyricsLocalAnchor[@"rate"] doubleValue]);
 
     // every gradient stop below is a fraction of this width.  before the render
@@ -2745,11 +3328,40 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
     // state.  leave the overlays alone and retry on the next tick instead.
     CGFloat width = CGRectGetWidth(renderTargetLabel.bounds);
     if (width < 1.0) {
-        DateLyricsDebugLog(@"[ANIM:P] skip line=%@ reason=target-not-laid-out target=%@",
-                           payload[@"lineId"] ?: @"-",
-                           renderTargetLabel == ownerLabel ? @"label" : @"marquee");
         return;
     }
+
+    // a line that is sung in order moves the way it does in apple music. any other keeps still letters.
+    NSArray<NSDictionary *> *units = sweep ? payload[@"units"] : nil;
+    DateLyricsSungLine *sung = DateLyricsSungLineForLabel(ownerLabel);
+    if (sung && ![sung showsText:text font:font units:units inLabel:renderTargetLabel]) {
+        DateLyricsRemoveProgressOverlay(ownerLabel);
+        sung = nil;
+    }
+    BOOL jump = NO;
+    if (!sung && units.count) {
+        sung = [[DateLyricsSungLine alloc] initWithLabel:renderTargetLabel text:text font:font units:units];
+        if (sung) {
+            DateLyricsRemoveProgressOverlay(ownerLabel); // slots of the other kind
+            // a line that only moved to another place, such as its scrolling track, has its syllables up already.
+            jump = payload[@"lineId"] && [payload[@"lineId"] isEqual:objc_getAssociatedObject(ownerLabel, kDateLyricsSungLineIdKey)];
+            objc_setAssociatedObject(ownerLabel, kDateLyricsSungLineIdKey, payload[@"lineId"], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [renderTargetLabel addSubview:sung];
+        }
+    }
+    pool = objc_getAssociatedObject(ownerLabel, kDateLyricsProgressSlotPoolKey);
+    if (!pool) {
+        pool = [NSMutableArray array];
+        objc_setAssociatedObject(ownerLabel, kDateLyricsProgressSlotPoolKey, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (sung) {
+        if (![sung.color isEqual:textColor]) sung.color = textColor;
+        DateLyricsHideLetters(renderTargetLabel);
+        // the light around the letters reaches past the label.
+        if (renderTargetLabel == ownerLabel) ownerLabel.clipsToBounds = NO;
+    }
+    UIView *overlayHome = sung ?: renderTargetLabel;
+    CGRect overlayFrame = sung ? sung.brightFrame : renderTargetLabel.bounds;
 
     // mark all slots unused
     for (DateLyricsProgressOverlaySlot *slot in pool) {
@@ -2808,24 +3420,36 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
         slot.lane = lane;
         slot.laneIndex = laneIndex;
         slot.renderTarget = renderTargetLabel;
+        slot.sungLine = sung;
         slot.overlayLabel.hidden = NO;
 
         UILabel *overlay = slot.overlayLabel;
         CAGradientLayer *mask = slot.maskLayer;
 
-        overlay.frame = renderTargetLabel.bounds;
-        overlay.font = font;
-        overlay.textAlignment = renderTargetLabel.textAlignment;
-        overlay.lineBreakMode = renderTargetLabel.lineBreakMode;
-        NSMutableAttributedString *overlayText = [[NSMutableAttributedString alloc] initWithString:text];
-        // must match the font datelyricsprogressglyphrect measured with, explicitly.
-        // leaving it to uilabel's attributed-text font fallback lets the overlay
-        // render at different metrics than the mask window was computed for.
-        [overlayText addAttribute:NSFontAttributeName value:font range:NSMakeRange(0, text.length)];
-        [overlayText addAttribute:NSForegroundColorAttributeName value:UIColor.clearColor range:NSMakeRange(0, text.length)];
-        [overlayText addAttribute:NSStrokeWidthAttributeName value:@0 range:NSMakeRange(0, text.length)];
-        [overlayText addAttribute:NSForegroundColorAttributeName value:textColor range:range];
-        overlay.attributedText = overlayText;
+        if (!CGRectEqualToRect(overlay.frame, overlayFrame)) overlay.frame = overlayFrame;
+        // a swept line is bright from end to end and drawn once; only its mask moves. lines
+        // with overlapping voices show just the active word and are redrawn for each.
+        NSRange lit = sweep ? NSMakeRange(0, text.length) : range;
+        if (sung) {
+            if (![slot.litColor isEqual:textColor]) overlay.backgroundColor = DateLyricsColorOver(textColor, YES);
+            slot.litColor = textColor;
+        } else if (![slot.litText isEqualToString:text] || !NSEqualRanges(slot.litRange, lit) || ![slot.litColor isEqual:textColor] ||
+            ![overlay.font isEqual:font] || overlay.textAlignment != renderTargetLabel.textAlignment ||
+            overlay.lineBreakMode != renderTargetLabel.lineBreakMode) {
+            overlay.font = font;
+            overlay.textAlignment = renderTargetLabel.textAlignment;
+            overlay.lineBreakMode = renderTargetLabel.lineBreakMode;
+            NSMutableAttributedString *overlayText = [[NSMutableAttributedString alloc] initWithString:text];
+            // must match the font datelyricsprogressglyphrect measured with, explicitly.
+            // leaving it to uilabel's attributed-text font fallback lets the overlay
+            // render at different metrics than the mask window was computed for.
+            [overlayText addAttribute:NSFontAttributeName value:font range:NSMakeRange(0, text.length)];
+            [overlayText addAttribute:NSForegroundColorAttributeName value:UIColor.clearColor range:NSMakeRange(0, text.length)];
+            [overlayText addAttribute:NSStrokeWidthAttributeName value:@0 range:NSMakeRange(0, text.length)];
+            [overlayText addAttribute:NSForegroundColorAttributeName value:DateLyricsColorOver(textColor, YES) range:lit];
+            overlay.attributedText = overlayText;
+            slot.litText = text; slot.litRange = lit; slot.litColor = textColor;
+        }
 
         CGRect glyphRect = DateLyricsProgressGlyphRect(text, font, range, renderTargetLabel);
         if (CGRectIsEmpty(glyphRect)) {
@@ -2838,9 +3462,16 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
         CGFloat span = MIN(MAX(CGRectGetWidth(glyphRect) / width, 0.0), 1.0 - start);
         NSTimeInterval begin = [segment[@"begin"] doubleValue];
         NSTimeInterval end = [segment[@"end"] doubleValue];
+        NSUInteger syllable = sung ? DateLyricsSungIndex(sung.units, begin) : NSNotFound;
         double fraction = end > begin ? MIN(MAX((elapsed - begin) / (end - begin), 0.0), 1.0) : 1.0;
         CGFloat feather = MIN(8.0 / width, MAX(1.0 / width, span * 0.5));
         CGFloat revealTravel = span + feather;
+        if (syllable != NSNotFound) {
+            // from where the light waited to where this syllable takes it.
+            start = sung.heads[syllable].doubleValue / width;
+            revealTravel = sung.heads[syllable + 1].doubleValue / width - start;
+            feather = DateLyricsSungFeather(font) / width;
+        }
         CGFloat edge = MIN(1.0, start + revealTravel * fraction);
         CGFloat softStart = MAX(0.0, edge - feather);
 
@@ -2851,10 +3482,26 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
 
         NSArray *to = @[@0.0, @(finalSolidEnd), @(finalEdge), @1.0];
 
-        mask.frame = overlay.bounds;
+        CGFloat head = start + revealTravel * fraction, lastHead = start + revealTravel;
+        CGFloat floor = 0.0, limit = 1.0;
+        if (syllable != NSNotFound) {
+            from = DateLyricsSweepLocations(head, feather, floor, limit);
+            to = DateLyricsSweepLocations(lastHead, feather, floor, limit);
+            edge = [from[2] doubleValue];
+            finalEdge = [to[2] doubleValue];
+        } else if (sweep) {
+            floor = MIN(start, DateLyricsNeighbourEdge(text, font, range, NO, renderTargetLabel, width));
+            limit = MAX(finalSolidEnd, DateLyricsNeighbourEdge(text, font, range, YES, renderTargetLabel, width));
+            from = DateLyricsSweepLocations(head, feather, floor, limit);
+            to = DateLyricsSweepLocations(lastHead, feather, floor, limit);
+            edge = [from[2] doubleValue];
+            finalEdge = [to[2] doubleValue];
+        }
 
-        if (overlay.superview != renderTargetLabel) {
-            [renderTargetLabel addSubview:overlay];
+        if (!CGRectEqualToRect(mask.frame, overlay.bounds)) mask.frame = overlay.bounds;
+
+        if (overlay.superview != overlayHome) {
+            [overlayHome addSubview:overlay];
         }
 
         CAGradientLayer *maskPresentation = (CAGradientLayer *)mask.presentationLayer;
@@ -2868,6 +3515,34 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
 
         BOOL sameSegment = [oldSegmentID isEqualToString:segmentID];
         BOOL isFrozen = [objc_getAssociatedObject(mask, kDateLyricsProgressFrozenKey) boolValue];
+
+        // a seek can stay inside one dot or a long held word. start over from the right place then;
+        // smaller differences are the coast after a pause or the clock being corrected.
+        NSArray *shown = presentationBefore.count == 4 ? presentationBefore : animationBefore ? nil : modelBefore;
+        if (sameSegment && shown.count == 4 && revealTravel > 0.0 &&
+            fabs([shown[2] doubleValue] - edge) / revealTravel * (end - begin) > 0.6) sameSegment = NO;
+
+        // the finger moves in small steps. glide from one to the next, in either direction.
+        if (gDateLyricsScrubbing) {
+            BOOL sameText = sameSegment || (sweep && [oldSegmentID hasPrefix:[NSString stringWithFormat:@"%@|", payload[@"lineId"] ?: @"-"]]);
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [mask removeAnimationForKey:@"DateLyricsProgressFill"];
+            [mask removeAnimationForKey:@"DateLyricsProgressSettle"];
+            mask.locations = from;
+            if (sameText && presentationBefore.count == 4) {
+                CABasicAnimation *glide = [CABasicAnimation animationWithKeyPath:@"locations"];
+                glide.fromValue = presentationBefore;
+                glide.toValue = from;
+                glide.duration = kDateLyricsScrubGlide;
+                glide.timingFunction = DateLyricsQuadEaseOut();
+                [mask addAnimation:glide forKey:@"DateLyricsProgressSettle"];
+            }
+            [CATransaction commit];
+            objc_setAssociatedObject(mask, kDateLyricsProgressFrozenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            slot.segmentIdentity = segmentID;
+            continue;
+        }
 
         // pause: hold where the pixels are, easing to a stop instead of cutting dead.
         // lane-agnostic on purpose: foreground syllables and ad-libs go through the same code.
@@ -2908,9 +3583,6 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
                 }
                 [CATransaction commit];
                 objc_setAssociatedObject(mask, kDateLyricsProgressFrozenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                DateLyricsDebugLog(@"[PAUSE:P] line=%@ lane=%@ seg=%@ held=%@ settled=%@ glide=%.2f v=%.3f/s",
-                                   payload[@"lineId"] ?: @"-", lane, segmentID,
-                                   DateLyricsFormatNumbers(held), DateLyricsFormatNumbers(settled), glide, velocity);
             }
             continue;
         }
@@ -2941,11 +3613,19 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
                     edge = heldEdge;
                     softStart = MAX(0.0, edge - feather);
                     from = @[@0.0, @(softStart), @(edge), @1.0];
+                    if (sweep) {
+                        // at the limit only the soft stop still tells how far the fill has come.
+                        head = MAX(edge, edge >= limit - 0.0001 ? (CGFloat)[held[1] doubleValue] + feather : 0.0);
+                        from = DateLyricsSweepLocations(head, feather, floor, limit);
+                    }
                 }
             }
         }
 
-        BOOL animate = rate > 0.0 && edge < finalEdge - 0.0001 && (end - elapsed) / rate > 1.0 / 60.0;
+        BOOL moves = sweep ? head < lastHead - 0.0001 : edge < finalEdge - 0.0001;
+        BOOL animate = rate > 0.0 && moves && (end - elapsed) / rate > 1.0 / 60.0;
+        // less than a frame is left: finish the word now. nothing else runs before the next one.
+        if (sweep && rate > 0.0 && !animate) from = to;
         BOOL reusedAnimation = NO;
 
         if (sameSegment && animationBefore && animate) {
@@ -2953,7 +3633,13 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
             // if the target gradient is the same, reuse the animation in flight
             NSArray *existingTarget = DateLyricsAnimTag(existing, @"dlTarget");
             if (existingTarget && [existingTarget isEqual:to]) {
-                reusedAnimation = YES;
+                // the in-flight fill must still land where the clock says the word ends;
+                // a seek or rate change inside the word makes it early/late, so rebuild.
+                double plannedRemaining = (end - elapsed) / rate;
+                double flyingRemaining = [DateLyricsAnimTag(existing, @"dlEndMedia") doubleValue] - CACurrentMediaTime();
+                // normal anchor adjustments move this by 0.1-0.3s; rebuilding on those replaces the
+                // pause glide / resume ramp with a plain fill. only a real seek or rate change.
+                reusedAnimation = fabs(plannedRemaining - flyingRemaining) < 0.6;
             }
         }
 
@@ -2965,7 +3651,16 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
             mask.locations = animate ? to : from;
             if (animate) {
                 NSTimeInterval duration = MAX(0.0, (end - elapsed) / rate);
-                CGFloat travel = (CGFloat)([to[2] doubleValue] - [from[2] doubleValue]);
+                CGFloat travel = sweep ? lastHead - head : (CGFloat)([to[2] doubleValue] - [from[2] doubleValue]);
+                NSArray *(^stopsAt)(double) = ^NSArray *(double progress) {
+                    if (sweep) return DateLyricsSweepLocations(head + (lastHead - head) * progress, feather, floor, limit);
+                    NSMutableArray *stops = [NSMutableArray arrayWithCapacity:4];
+                    for (NSUInteger k = 0; k < 4; k++) {
+                        double f = [from[k] doubleValue], tt = [to[k] doubleValue];
+                        [stops addObject:@(f + (tt - f) * progress)];
+                    }
+                    return stops;
+                };
                 CAAnimation *fill = nil;
                 double rampFraction = 0.0, initialSpeed = 0.0;
 
@@ -2977,8 +3672,7 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
                     // the pause glide left the edge slightly ahead of the song.  hold still for
                     // exactly as long as the clock needs to reach it (at the word's natural
                     // speed), then accelerate from rest and still land on the word's end.
-                    CGFloat naturalVelocity = duration > 0.0
-                        ? (CGFloat)([to[2] doubleValue] - ([from[2] doubleValue] - leadEdge)) / duration : 0.0;
+                    CGFloat naturalVelocity = duration > 0.0 ? (travel + leadEdge) / duration : 0.0;
                     if (resumeVelocity <= 0.0001 && leadEdge > 0.0005 && naturalVelocity > 0.0) {
                         holdTime = MIN(MIN((NSTimeInterval)(leadEdge / naturalVelocity), 0.30), duration * 0.5);
                     }
@@ -2992,15 +3686,28 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
                         NSTimeInterval t = duration * ((double)i / (double)steps);
                         double progress = t <= holdTime ? 0.0
                             : DateLyricsResumeProgress((t - holdTime) / active, rampFraction, initialSpeed);
-                        NSMutableArray *stops = [NSMutableArray arrayWithCapacity:4];
-                        for (NSUInteger k = 0; k < 4; k++) {
-                            double f = [from[k] doubleValue], tt = [to[k] doubleValue];
-                            [stops addObject:@(f + (tt - f) * progress)];
-                        }
-                        [values addObject:stops];
+                        [values addObject:stopsAt(progress)];
                     }
                     CAKeyframeAnimation *keyed = [CAKeyframeAnimation animationWithKeyPath:@"locations"];
                     keyed.values = values;
+                    keyed.calculationMode = kCAAnimationLinear;
+                    keyed.duration = duration;
+                    fill = keyed;
+                } else if (sweep && (head - feather < floor - 0.0001 || lastHead > limit + 0.0001)) {
+                    // syllables of one word touch, so the soft part first grows out of the
+                    // previous one and is then squeezed against the next one.
+                    NSMutableArray *values = [NSMutableArray array], *times = [NSMutableArray array];
+                    double bends[] = {0.0, (floor + feather - head) / travel, (limit - head) / travel, 1.0};
+                    if (bends[1] > bends[2]) { double t = bends[1]; bends[1] = bends[2]; bends[2] = t; }
+                    for (NSUInteger i = 0; i < 4; i++) {
+                        double t = MIN(1.0, MAX(0.0, bends[i]));
+                        if (times.count && t - [times.lastObject doubleValue] < 0.0001) continue;
+                        [times addObject:@(t)];
+                        [values addObject:stopsAt(t)];
+                    }
+                    CAKeyframeAnimation *keyed = [CAKeyframeAnimation animationWithKeyPath:@"locations"];
+                    keyed.values = values;
+                    keyed.keyTimes = times;
                     keyed.calculationMode = kCAAnimationLinear;
                     keyed.duration = duration;
                     fill = keyed;
@@ -3026,59 +3733,31 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
                 [fill setValue:@(fillStart + duration) forKey:@"dlEndMedia"];
                 // a pause that lands during the hold must not glide: nothing is moving yet.
                 [fill setValue:@(fillStart + holdTime) forKey:@"dlHoldUntil"];
+                DateLyricsLimitFrameRate(fill, steadyVelocity * width);
                 [mask addAnimation:fill forKey:@"DateLyricsProgressFill"];
-                if (resumingFromPause) {
-                    DateLyricsDebugLog(@"[RESUME:P] line=%@ lane=%@ seg=%@ from=%@ to=%@ dur=%.3f hold=%.3f ramp=%.2f",
-                                       payload[@"lineId"] ?: @"-", lane, segmentID,
-                                       DateLyricsFormatNumbers(from), DateLyricsFormatNumbers(to),
-                                       duration, holdTime, rampFraction);
-                }
             }
             [CATransaction commit];
         }
 
         slot.segmentIdentity = segmentID;
 
-        DateLyricsDebugLog(
-            @"[ANIM:P] gen=%lu line=%@ oldSegment=%@ newSegment=%@ "
-             "rate=%.2f elapsed=%.3f wordBegin=%.3f wordEnd=%.3f fraction=%.3f "
-             "modelBefore=%@ presentationBefore=%@ modelAfter=%@ "
-             "animation=%d->%d%s target=%@",
-            (unsigned long)gDateLyricsAnchorGeneration,
-            payload[@"lineId"] ?: @"-",
-            oldSegmentID ?: @"none",
-            segmentID,
-            rate,
-            elapsed,
-            begin,
-            end,
-            fraction,
-            DateLyricsFormatNumbers(modelBefore),
-            DateLyricsFormatNumbers(presentationBefore),
-            DateLyricsFormatNumbers(mask.locations),
-            animationBefore,
-            [mask animationForKey:@"DateLyricsProgressFill"] != nil,
-            reusedAnimation ? " (reused)" : "",
-            renderTargetLabel == ownerLabel ? @"label" : @"marquee"
-        );
     }
 
     for (DateLyricsProgressOverlaySlot *slot in pool) {
         if (!slot.inUse) slot.overlayLabel.hidden = YES;
     }
+    [sung singAt:elapsed moving:rate > 0.0 && !gDateLyricsScrubbing jump:jump];
 
-    DateLyricsDebugLog(@"PROGRESS_STATE line=%@ elapsed=%.3f completed=%lu active=%@ target=%@",
-                       payload[@"lineId"] ?: @"-",
-                       elapsed,
-                       (unsigned long)[payload[@"completedRanges"] count],
-                       DateLyricsFormatSegments(payload[@"progressSegments"]),
-                       renderTargetLabel == ownerLabel ? @"label" : @"marquee");
 }
 
 
 // a brief visual bridge between the live karaoke label and the fully lit aod
 // line. the underlying lyric clock/renderer continues to own the actual content.
 static NSTimeInterval DateLyricsMarqueeHoldForLine(NSTimeInterval timelineDuration, CGFloat overflow);
+static NSTimeInterval DateLyricsScrollDuration(NSDictionary *payload) {
+    NSNumber *limited = payload[@"scrollDuration"];
+    return MAX(0.0, limited ? limited.doubleValue : [payload[@"lineEnd"] doubleValue] - [payload[@"lineBegin"] doubleValue]);
+}
 static CGFloat DateLyricsMarqueeHandoffWakeX(NSTimeInterval phase, NSTimeInterval entryPhase, NSTimeInterval timelineDuration, NSTimeInterval holdDuration, CGFloat overflow, double rate, CGFloat startX, NSTimeInterval duration);
 static CGFloat DateLyricsMarqueeHandoffWakeMotionX(NSTimeInterval phase, NSTimeInterval entryPhase, NSTimeInterval timelineDuration, NSTimeInterval holdDuration, CGFloat overflow, double rate, CGFloat startX, CGFloat startVelocity, NSTimeInterval duration);
 static CGFloat DateLyricsMarqueeWakePhaseX(double phase, double entryPhase, double timeline, double hold, CGFloat overflow, double rate, CGFloat start, CGFloat velocity, double duration);
@@ -3090,6 +3769,13 @@ static CGFloat DateLyricsWakeTrackFillEdge(UILabel *target, NSDictionary *payloa
     NSString *text = target.attributedText.string ?: target.text;
     if (width <= 1 || !text.length) return 0;
     CGFloat edge = 0;
+    elapsed += [payload[@"lead"] doubleValue];
+    NSArray *units = payload[@"units"];
+    if (units.count && [payload[@"text"] isEqual:text]) {
+        if (DateLyricsSungIndex(units, elapsed) == NSNotFound) return 0;
+        NSArray *heads = DateLyricsSungHeads(units, target.font, ^CGRect(NSRange r) { return DateLyricsProgressGlyphRect(text, target.font, r, target); });
+        if (heads) return MIN(1.0, MAX(0.0, DateLyricsSungHeadAt(units, heads, elapsed) / width));
+    }
     for (NSDictionary *range in payload[@"completedRanges"]) {
         if ([range[@"lane"] isEqual:@"background"]) continue;
         NSRange r = NSMakeRange([range[@"loc"] unsignedIntegerValue], [range[@"len"] unsignedIntegerValue]);
@@ -3118,10 +3804,21 @@ static CGFloat DateLyricsWakeTrackFillEdge(UILabel *target, NSDictionary *payloa
 static NSDictionary *DateLyricsWakeFillPayload(UILabel *target, double elapsed) {
     NSDictionary *payload = gDateLyricsCurrentPayload;
     if (gDateLyricsCurrentScore.trackId == [gDateLyricsLocalAnchor[@"trackId"] integerValue]) {
-        for (DateLyricsTimedLine *source in gDateLyricsCurrentScore.lines) {
-            DateLyricsTimedLine *line = DateLyricsGetFilteredLine(source);
+        NSArray<DateLyricsTimedLine *> *lines = gDateLyricsCurrentScore.lines;
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            DateLyricsTimedLine *line = DateLyricsGetFilteredLine(lines[i]), *after = nil;
             if (!line || ![payload[@"lineId"] isEqual:@(line.begin)]) continue;
-            payload = DateLyricsResolveWordPayloadFullScan(line, elapsed, NULL, NULL) ?: payload;
+            // awake, the last words are lit in time for the next line.
+            for (NSUInteger k = i + 1; k < lines.count && !after; k++) {
+                DateLyricsTimedLine *next = DateLyricsGetFilteredLine(lines[k]);
+                if (next.begin > line.begin) after = next;
+            }
+            if (after && DateLyricsTransitionsAvailable())
+                line = DateLyricsLineLeaving(line, after.begin - DateLyricsLeadForNextLine(i, after.begin, NULL) + DateLyricsSungLead(line));
+            double lead = DateLyricsSungLead(line);
+            NSMutableDictionary *found = [DateLyricsResolveWordPayloadFullScan(line, elapsed + lead, NULL, NULL) mutableCopy];
+            if (lead > 0.0) found[@"lead"] = @(lead);
+            payload = found ?: payload;
             break;
         }
     }
@@ -3153,18 +3850,20 @@ static NSDictionary *DateLyricsWakeFillPayload(UILabel *target, double elapsed) 
         }
         mapped[key] = ranges;
     }
+    mapped[@"units"] = DateLyricsSungUnitsInRange(payload[@"units"], visible);
     return mapped;
-}
-
-static CGFloat DateLyricsPredictedWakeFillEdge(UILabel *target, double startElapsed, NSTimeInterval duration) {
-    double rate = MAX(0.0, [gDateLyricsLocalAnchor[@"rate"] doubleValue]);
-    double elapsed = startElapsed + MAX(0.0, duration) * rate;
-    NSDictionary *payload = DateLyricsWakeFillPayload(target, elapsed);
-    return payload ? DateLyricsWakeTrackFillEdge(target, payload, elapsed) : 1.0;
 }
 
 // one display transition owns one window. new lyrics inherit its remaining
 // time instead of making the outgoing line race a predicted lyric boundary.
+// a moment after locking, usually 0.85 s, ios redraws the screen itself. the way in is done just
+// before that, or the two show up as a flash. every lock measures it for the next one.
+
+static NSTimeInterval DateLyricsAODEntryForRedraw(NSTimeInterval redraw, NSTimeInterval current) {
+    if (redraw < 0.3 || redraw > 1.5) return current; // a quick relock, or not this redraw
+    return MIN(0.7, MAX(0.45, redraw - 0.15));
+}
+
 static NSTimeInterval DateLyricsDisplayHandoffDuration(CFTimeInterval deadline, CFTimeInterval now) {
     return deadline > 0 ? MIN(0.85, MAX(0.0, deadline - now)) : 0.85;
 }
@@ -3175,12 +3874,16 @@ static NSTimeInterval DateLyricsDisplayHandoffDuration(CFTimeInterval deadline, 
 @property (nonatomic, strong) id lineID;
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, assign) CGFloat edge;
-@property (nonatomic, assign) BOOL canSweep;
 @property (nonatomic, assign) BOOL wordTimed;
 @property (nonatomic, strong) UIView *marqueeTrack;
 @property (nonatomic, strong) UILabel *marqueeFill;
 @property (nonatomic, assign) CGFloat marqueeX;
 @property (nonatomic, assign) CGFloat marqueeVelocity;
+@property (nonatomic, assign) CGFloat scale;     // smaller on always-on when the line is long. zero means full size
+@property (nonatomic, assign) CGFloat clipLeft;  // the piece of the line that shows, while only a piece does
+@property (nonatomic, assign) CGFloat clipRight;
+@property (nonatomic, strong) CALayer *clip;
+@property (nonatomic, copy) NSString *shown;     // what the label itself says. text is always the whole line
 @property (nonatomic, assign) BOOL capturedMarquee;
 @property (nonatomic, assign) BOOL interrupted;
 @property (nonatomic, assign) BOOL enteringAOD;
@@ -3188,16 +3891,19 @@ static NSTimeInterval DateLyricsDisplayHandoffDuration(CFTimeInterval deadline, 
 @property (nonatomic, assign) CFTimeInterval deadline;
 @property (nonatomic, strong) CAGradientLayer *fillMask;
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *laneStarts;
+@property (nonatomic, strong) DateLyricsSungLine *sung; // the lit line itself, which then takes the place of both labels
 @property (nonatomic, copy) NSDictionary<NSString *, CAGradientLayer *> *laneMasks;
 @end
 @implementation DateLyricsDisplayMorph
 @end
 
+// a line that starts in the last moments of a hand-off comes in the normal way: its own fill would
+// have to rush across in a few frames.
 static BOOL DateLyricsDisplayMorphCanContinue(DateLyricsDisplayMorph *morph) {
     return morph && DateLyricsRenderingActive() && gDateLyricsEnabled && gDateLyricsAODEnabled &&
         morph.enteringAOD == gDateLyricsAlwaysOnDisplay &&
         morph.trackID == [gDateLyricsLocalAnchor[@"trackId"] integerValue] &&
-        morph.deadline > CACurrentMediaTime();
+        morph.deadline > CACurrentMediaTime() + 0.25;
 }
 
 static void DateLyricsCancelDisplayMorph(_UIAnimatingLabel *label) {
@@ -3217,15 +3923,24 @@ static BOOL DateLyricsMarqueeAvailableForLabel(_UIAnimatingLabel *label) {
     return DateLyricsMarqueeAvailable() && !objc_getAssociatedObject(label, kDateLyricsDisplayMorphKey);
 }
 
+// arabic, hebrew and related scripts. the first letter decides, as it does for the text itself.
+static BOOL DateLyricsTextIsRightToLeft(NSString *text) {
+    NSRange letter = [text rangeOfCharacterFromSet:NSCharacterSet.letterCharacterSet];
+    if (letter.location == NSNotFound) return NO;
+    unichar first = [text characterAtIndex:letter.location];
+    return (first >= 0x0590 && first <= 0x08FF) || (first >= 0xFB1D && first <= 0xFDFF) || (first >= 0xFE70 && first <= 0xFEFC);
+}
+
 // aod payloads deliberately omit word timing. check the filtered source line
 // so mixed scores and lines reached while already dim retain the right policy.
 static BOOL DateLyricsCurrentLineSupportsFillHandoff(void) {
-    if (!gDateLyricsProgressiveFill || !gDateLyricsWordHighlighting) return NO;
+    if (gDateLyricsCurrentPayload[@"break"]) return NO; // always-on has its own pictures
+    if (DateLyricsTextIsRightToLeft(gDateLyricsCurrentPayload[@"text"])) return NO;
     if ([gDateLyricsCurrentPayload[@"wordTimed"] boolValue]) return YES;
     id lineID = gDateLyricsCurrentPayload[@"lineId"];
     for (DateLyricsTimedLine *source in gDateLyricsCurrentScore.lines) {
-        if ([lineID isEqual:@(source.begin)])
-            return DateLyricsLineHasWordTiming(DateLyricsGetFilteredLine(source));
+        DateLyricsTimedLine *line = DateLyricsGetFilteredLine(source);
+        if (line && [lineID isEqual:@(line.begin)]) return DateLyricsLineHasWordTiming(line);
     }
     return NO;
 }
@@ -3244,82 +3959,20 @@ static NSArray *DateLyricsDisplayedProgressLocations(CAGradientLayer *mask) {
     return locations;
 }
 
-// read the pixels currently revealed, not a mask's model value (which already
-// holds its eventual target while core animation is animating toward it).
-static CGFloat DateLyricsDisplayedFillEdgeInTarget(_UIAnimatingLabel *label, UILabel *target) {
-    CGFloat edge = 0.0;
-    CGFloat width = CGRectGetWidth(target.bounds);
-    if (width < 1.0) return 0.0;
-    NSArray<DateLyricsProgressOverlaySlot *> *pool = objc_getAssociatedObject(label, kDateLyricsProgressSlotPoolKey);
-    for (DateLyricsProgressOverlaySlot *slot in pool) {
-        if (!slot.inUse || slot.overlayLabel.hidden || slot.renderTarget != target ||
-            ![slot.lane isEqualToString:@"foreground"]) continue;
-        NSArray *locations = DateLyricsDisplayedProgressLocations(slot.maskLayer);
-        if (locations.count == 4) edge = MAX(edge, [locations[2] doubleValue]);
-    }
-    NSDictionary *payload = gDateLyricsCurrentPayload;
-    NSString *text = target.attributedText.string ?: target.text;
-    for (NSDictionary *range in payload[@"completedRanges"]) {
-        if ([range[@"lane"] isEqual:@"background"]) continue;
-        NSRange r = NSMakeRange([range[@"loc"] unsignedIntegerValue], [range[@"len"] unsignedIntegerValue]);
-        if (!r.length || r.location > text.length || r.length > text.length - r.location) continue;
-        CGRect rect = DateLyricsProgressGlyphRect(text, target.font, r, target);
-        if (!CGRectIsEmpty(rect)) edge = MAX(edge, CGRectGetMaxX(rect) / width);
-    }
-    return MIN(MAX(edge, 0.0), 1.0);
-}
-
-static CGFloat DateLyricsDisplayedFillEdge(_UIAnimatingLabel *label) {
-    UILabel *content = objc_getAssociatedObject(label, kDateLyricsMarqueeContentLabelKey);
-    UIView *track = objc_getAssociatedObject(label, kDateLyricsMarqueeTrackKey);
-    if (content && track && CGRectGetWidth(label.bounds) > 1.0) {
-        CGFloat edge = DateLyricsDisplayedFillEdgeInTarget(label, content) * CGRectGetWidth(content.bounds);
-        CGFloat x = [[(track.layer.presentationLayer ?: track.layer) valueForKeyPath:@"transform.translation.x"] doubleValue];
-        return MIN(1.0, MAX(0.0, (edge + x) / CGRectGetWidth(label.bounds)));
-    }
-    return DateLyricsDisplayedFillEdgeInTarget(label, label);
-}
-
 static UILabel *DateLyricsCopyHandoffLabel(UILabel *source) {
     UILabel *copy = [[UILabel alloc] initWithFrame:source.frame];
     copy.font = source.font; copy.textAlignment = source.textAlignment;
     copy.numberOfLines = source.numberOfLines; copy.lineBreakMode = source.lineBreakMode;
     copy.adjustsFontSizeToFitWidth = source.adjustsFontSizeToFitWidth;
+    copy.minimumScaleFactor = source.minimumScaleFactor;
     copy.textColor = source.textColor; copy.backgroundColor = UIColor.clearColor;
-    copy.attributedText = source.attributedText;
+    copy.attributedText = DateLyricsLetters(source);
     if (!copy.attributedText) copy.text = source.text;
     DateLyricsSplitPlan *plan = objc_getAssociatedObject(source, kDateLyricsSplitPlanKey);
     if (plan) objc_setAssociatedObject(copy, kDateLyricsSplitPlanKey, plan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return copy;
 }
 
-// substitute layouts with complementary clips. crossfading text briefly draws
-// both glyph runs in the same pixels, especially when aod truncates a split line.
-static void DateLyricsReplaceHandoffLayout(UIView *outgoing, UIView *incoming, NSTimeInterval duration, CFTimeInterval start) {
-    CGFloat viewportWidth = CGRectGetWidth(incoming.bounds);
-    CGFloat outgoingWidth = CGRectGetWidth(outgoing.bounds);
-    CGFloat height = CGRectGetHeight(incoming.bounds);
-    CAShapeLayer *incomingClip = [CAShapeLayer layer]; incomingClip.frame = incoming.bounds;
-    CAShapeLayer *outgoingClip = [CAShapeLayer layer]; outgoingClip.frame = outgoing.bounds;
-    CGPathRef incomingFrom = CGPathCreateCopy([UIBezierPath bezierPathWithRect:CGRectMake(0, 0, 0, height)].CGPath);
-    CGPathRef incomingTo = CGPathCreateCopy([UIBezierPath bezierPathWithRect:CGRectMake(0, 0, viewportWidth, height)].CGPath);
-    CGPathRef outgoingFrom = CGPathCreateCopy([UIBezierPath bezierPathWithRect:CGRectMake(0, 0, outgoingWidth, height)].CGPath);
-    CGPathRef outgoingTo = CGPathCreateCopy([UIBezierPath bezierPathWithRect:CGRectMake(viewportWidth, 0, MAX(0, outgoingWidth - viewportWidth), height)].CGPath);
-    incomingClip.path = incomingTo; incoming.layer.mask = incomingClip;
-    outgoingClip.path = outgoingTo; outgoing.layer.mask = outgoingClip;
-    CABasicAnimation *replace = [CABasicAnimation animationWithKeyPath:@"path"];
-    replace.fromValue = (__bridge id)incomingFrom; replace.toValue = (__bridge id)incomingTo;
-    replace.beginTime = [incomingClip convertTime:start fromLayer:nil]; replace.duration = duration;
-    replace.fillMode = kCAFillModeBackwards;
-    replace.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    [incomingClip addAnimation:replace forKey:@"DateLyricsAODLanding"];
-    CABasicAnimation *remove = [replace copy];
-    remove.fromValue = (__bridge id)outgoingFrom; remove.toValue = (__bridge id)outgoingTo;
-    remove.beginTime = [outgoingClip convertTime:start fromLayer:nil];
-    [outgoingClip addAnimation:remove forKey:@"DateLyricsAODLanding"];
-    CGPathRelease(incomingFrom); CGPathRelease(incomingTo);
-    CGPathRelease(outgoingFrom); CGPathRelease(outgoingTo);
-}
 
 // sample the same linear keyframes used by the live marquee. if core
 // animation has no presentation layer yet, its model is the eventual endpoint
@@ -3382,26 +4035,15 @@ static CGFloat DateLyricsMarqueeContinuationX(CGFloat start, CGFloat end, CGFloa
 
 // a fill can reverse direction mid-handoff. retain its signed speed through
 // the turn and meet the live fill's speed at the predicted wake destination.
-static CGFloat DateLyricsFillHandoffEdge(CGFloat start, CGFloat end, CGFloat startVelocity, CGFloat endVelocity, double duration, double phase) {
-    double t = MIN(1.0, MAX(0.0, phase));
+static CGFloat DateLyricsHandoffCurve(CGFloat start, CGFloat end, CGFloat startVelocity, CGFloat endVelocity, double duration, double phase) {
+    double t = MIN(1.0, MAX(0.0, phase)), t2 = t * t, t3 = t2 * t;
     if (duration <= 0) return end;
-    double t2 = t*t, t3 = t2*t;
-    double edge = (2*t3-3*t2+1)*start + (-2*t3+3*t2)*end +
-        (t3-2*t2+t)*startVelocity*duration + (t3-t2)*endVelocity*duration;
-    return MIN(1.0, MAX(0.0, edge));
+    return (2*t3-3*t2+1)*start + (-2*t3+3*t2)*end + (t3-2*t2+t)*startVelocity*duration + (t3-t2)*endVelocity*duration;
+}
+static CGFloat DateLyricsFillHandoffEdge(CGFloat start, CGFloat end, CGFloat startVelocity, CGFloat endVelocity, double duration, double phase) {
+    return MIN(1.0, MAX(0.0, DateLyricsHandoffCurve(start, end, startVelocity, endVelocity, duration, phase)));
 }
 
-// if a wake is interrupted while scrolling right, retain that motion briefly
-// and turn toward the aod tail continuously, within the real viewport bounds.
-static CGFloat DateLyricsMarqueeLockX(CGFloat start, CGFloat end, CGFloat velocity, double duration, double phase, CGFloat overflow) {
-    if (velocity <= 0 || end >= start || duration <= 0)
-        return DateLyricsMarqueeContinuationX(start, end, velocity, duration, phase);
-    double t = MIN(1.0, MAX(0.0, phase));
-    double distance = end-start;
-    double tangent = MAX(-3.0, velocity*duration/distance);
-    double eased = (-2*t*t*t+3*t*t) + tangent*(t*t*t-2*t*t+t);
-    return MAX(-overflow, MIN(0.0, start+distance*eased));
-}
 
 // presentation owns the visible position. when unavailable, sample the running
 // linear/keyframed fill at its current time instead of rewinding to fromvalue.
@@ -3489,6 +4131,66 @@ static CGFloat DateLyricsPredictedLaneEdge(UILabel *target, NSString *lane, doub
     return DateLyricsWakeTrackFillEdge(target, onlyLane, elapsed);
 }
 
+static CGFloat DateLyricsVisibleScale(CALayer *layer) {
+    CGFloat scale = [[(layer.presentationLayer ?: layer) valueForKeyPath:@"transform.scale.x"] doubleValue];
+    return scale > 0.01 ? scale : 1;
+}
+
+// how a line stands on the glass: where its track is, its size, and which piece of it shows.
+// always-on and the way in and out of it all use this, so there is nothing to swap at the end.
+typedef struct { CGFloat x, scale, left, right; } DateLyricsLineLook;
+
+static DateLyricsLineLook DateLyricsLookForPiece(NSString *line, NSRange piece, UIFont *font, CGFloat viewport, NSTextAlignment alignment) {
+    CGFloat whole = DateLyricsMeasuredLineWidth(line, font);
+    DateLyricsLineLook look = {0, 1, 0, whole};
+    if (piece.length < line.length) {
+        // measured up to its end, because a space at the end of a text has no width.
+        look.right = DateLyricsMeasuredLineWidth([line substringToIndex:NSMaxRange(piece)], font);
+        look.left = piece.location ? MAX(0, look.right - DateLyricsMeasuredLineWidth([line substringWithRange:piece], font)) : 0;
+    }
+    CGFloat width = look.right - look.left;
+    if (width > viewport + 0.5) look.scale = viewport / width;
+    CGFloat room = viewport - width * look.scale;
+    CGFloat begin = alignment == NSTextAlignmentCenter ? room / 2 : alignment == NSTextAlignmentRight ? room : 0;
+    // the track shrinks around its own middle.
+    look.x = begin - whole / 2 * (1 - look.scale) - look.left * look.scale;
+    return look;
+}
+
+// from one place to another. what scrolls keeps its speed at first and loses it on the way.
+static CGFloat DateLyricsSettleX(CGFloat start, CGFloat end, CGFloat velocity, double duration, double t) {
+    return start + (end - start) * t * t * (3 - 2 * t) + velocity * duration * t * (1 - t) * (1 - t);
+}
+
+static CATransform3D DateLyricsLookTransform(CGFloat x, CGFloat scale) {
+    return CATransform3DScale(CATransform3DMakeTranslation(x, 0, 0), scale, scale, 1);
+}
+
+// where the words on the label are in the whole line. not found when they belong to another line.
+static NSRange DateLyricsPieceOfLine(NSString *line, NSString *shown, UILabel *label) {
+    if (!line.length || !shown.length) return NSMakeRange(NSNotFound, 0);
+    if ([line isEqualToString:shown]) return NSMakeRange(0, line.length);
+    DateLyricsSplitPlan *plan = objc_getAssociatedObject(label, kDateLyricsSplitPlanKey);
+    if ([plan.text isEqualToString:line] && plan.lastIndex < plan.segments.count) {
+        NSRange range = plan.segments[plan.lastIndex].rangeValue;
+        if (NSMaxRange(range) <= line.length && [[line substringWithRange:range] isEqualToString:shown]) return range;
+    }
+    NSNumber *part = DateLyricsCurrentRenderablePayload()[@"partLoc"];
+    if (part && part.unsignedIntegerValue + shown.length <= line.length) {
+        NSRange range = NSMakeRange(part.unsignedIntegerValue, shown.length);
+        if ([[line substringWithRange:range] isEqualToString:shown]) return range;
+    }
+    return [line rangeOfString:shown];
+}
+
+static NSString *DateLyricsWholeLine(void) {
+    NSDictionary *payload = gDateLyricsCurrentPayload;
+    if (gDateLyricsForceLowercase) payload = DateLyricsPayloadByApplyingLowercaseSafely(payload);
+    return payload[@"text"];
+}
+
+static DateLyricsSungLine *DateLyricsTakeSungLine(_UIAnimatingLabel *label, BOOL fill);
+
 static void DateLyricsCaptureFillHandoff(DateLyricsDisplayMorph *morph, _UIAnimatingLabel *label) {
     UIView *sourceTrack = objc_getAssociatedObject(label, kDateLyricsMarqueeTrackKey);
     UILabel *sourceText = objc_getAssociatedObject(label, kDateLyricsMarqueeContentLabelKey);
@@ -3508,7 +4210,7 @@ static void DateLyricsCaptureFillHandoff(DateLyricsDisplayMorph *morph, _UIAnima
     if (!scrolling) base.frame = sourceText.bounds;
     if (gDateLyricsAlwaysOnDisplay && morph.wordTimed) {
         NSMutableAttributedString *dim = [base.attributedText mutableCopy];
-        [dim addAttribute:NSForegroundColorAttributeName value:[DateLyricsBaseTextColorForLabel(label) colorWithAlphaComponent:0.35] range:NSMakeRange(0, dim.length)];
+        [dim addAttribute:NSForegroundColorAttributeName value:DateLyricsUnsungColor(DateLyricsBaseTextColorForLabel(label)) range:NSMakeRange(0, dim.length)];
         base.attributedText = dim;
         morph.laneStarts = nil; // aod starts both streams fully revealed.
     }
@@ -3522,15 +4224,61 @@ static void DateLyricsCaptureFillHandoff(DateLyricsDisplayMorph *morph, _UIAnima
         DateLyricsCaptureMarqueeMotion(sourceTrack.layer, &x, &velocity);
         morph.marqueeX = x; morph.marqueeVelocity = velocity;
     }
-    track.layer.transform = CATransform3DMakeTranslation(morph.marqueeX, 0, 0);
+    morph.scale = scrolling ? DateLyricsVisibleScale(sourceTrack.layer) : 1;
     [container addSubview:track];
     UILabel *filled = DateLyricsCopyHandoffLabel(sourceText);
     if (!scrolling) filled.frame = sourceText.bounds;
+    base.adjustsFontSizeToFitWidth = filled.adjustsFontSizeToFitWidth = NO; // the track itself shrinks
+    NSString *line = DateLyricsWholeLine(), *shown = label.attributedText.string ?: label.text;
+    NSRange piece = DateLyricsPieceOfLine(line, shown, label);
+    CGFloat viewport = CGRectGetWidth(label.bounds), whole = piece.length ? DateLyricsMeasuredLineWidth(line, label.font) : 0;
+    if (!scrolling && whole > viewport + 0.5) {
+        // the label only shows a piece, or an ellipsis. put the whole line behind it, at the same place.
+        BOOL cut = piece.length == line.length;
+        DateLyricsLineLook look = DateLyricsLookForPiece(line, piece, label.font, viewport, label.textAlignment);
+        if (cut && !gDateLyricsAlwaysOnDisplay) look = (DateLyricsLineLook){0, 1, 0, whole};
+        track.bounds = CGRectMake(0, 0, whole, CGRectGetHeight(label.bounds));
+        track.center = CGPointMake(whole / 2, CGRectGetHeight(label.bounds) / 2);
+        for (UILabel *part in @[base, filled]) {
+            NSDictionary *style = part.attributedText.length ? [part.attributedText attributesAtIndex:part.attributedText.length - 1 effectiveRange:NULL] : nil;
+            part.attributedText = [[NSAttributedString alloc] initWithString:line attributes:style];
+            part.textAlignment = NSTextAlignmentLeft; part.lineBreakMode = NSLineBreakByClipping; part.frame = track.bounds;
+        }
+        UIColor *color = DateLyricsBaseTextColorForLabel(label);
+        NSMutableAttributedString *behind = [base.attributedText mutableCopy];
+        [behind addAttribute:NSForegroundColorAttributeName value:morph.wordTimed ? DateLyricsUnsungColor(color) : color range:NSMakeRange(0, behind.length)];
+        base.attributedText = behind;
+        NSMutableDictionary *starts = [NSMutableDictionary dictionary];
+        for (NSString *lane in morph.laneStarts) {
+            // from the label's own measure to that of the whole line.
+            NSDictionary *was = morph.laneStarts[lane];
+            CGFloat move = -look.x;
+            starts[lane] = @{@"edge": @(MIN(1, MAX(0, ([was[@"edge"] doubleValue] * viewport + move) / whole))),
+                             @"soft": @(MIN(1, MAX(0, ([was[@"soft"] doubleValue] * viewport + move) / whole))),
+                             @"velocity": @([was[@"velocity"] doubleValue] * viewport / whole)};
+        }
+        if (starts.count) { morph.laneStarts = starts; morph.edge = [starts[@"foreground"][@"edge"] doubleValue]; }
+        morph.marqueeX = look.x; morph.scale = look.scale;
+        if (!cut) { morph.clipLeft = look.left; morph.clipRight = look.right; }
+        morph.text = line;
+        morph.capturedMarquee = YES;
+    }
+    track.layer.transform = DateLyricsLookTransform(morph.marqueeX, morph.scale);
     NSMutableAttributedString *bright = [filled.attributedText mutableCopy];
     if (!bright) bright = [[NSMutableAttributedString alloc] initWithString:sourceText.text ?: @""];
-    [bright addAttribute:NSForegroundColorAttributeName value:DateLyricsBaseTextColorForLabel(label) range:NSMakeRange(0, bright.length)];
+    [bright addAttribute:NSForegroundColorAttributeName value:DateLyricsColorOver(DateLyricsBaseTextColorForLabel(label), morph.wordTimed) range:NSMakeRange(0, bright.length)];
     filled.attributedText = bright;
     morph.snapshot = container; morph.marqueeTrack = track; morph.marqueeFill = filled;
+    // the line that is lit goes along just as it is, light and all.
+    BOOL samePlace = scrolling || whole <= viewport + 0.5;
+    DateLyricsSungLine *sung = samePlace ? DateLyricsTakeSungLine(label, NO) : nil;
+    if (sung) {
+        DateLyricsShowLetters(sourceText);
+        sung.frame = CGRectOffset(sung.frame, CGRectGetMinX(base.frame), CGRectGetMinY(base.frame));
+        [track addSubview:sung];
+        morph.sung = sung;
+    }
+    container.clipsToBounds = !samePlace || scrolling; // its glow reaches past the label
 }
 
 // the model already contains its endpoint. reversals must use the visible
@@ -3539,7 +4287,7 @@ static CGFloat DateLyricsDisplayedMorphEdge(CAGradientLayer *mask) {
     CAGradientLayer *presentation = (CAGradientLayer *)mask.presentationLayer;
     NSArray *locations = presentation.locations;
     if (locations.count != 4) {
-        CABasicAnimation *animation = (CABasicAnimation *)([mask animationForKey:@"DateLyricsMarqueeFinishFill"] ?: [mask animationForKey:@"DateLyricsDisplayMorph"]);
+        CABasicAnimation *animation = (CABasicAnimation *)([mask animationForKey:@"DateLyricsMarqueeFinishFill"] );
         locations = [animation isKindOfClass:CABasicAnimation.class] ? animation.fromValue : nil;
         if (locations.count != 4) locations = mask.locations;
     }
@@ -3548,12 +4296,17 @@ static CGFloat DateLyricsDisplayedMorphEdge(CAGradientLayer *mask) {
 
 static DateLyricsDisplayMorph *DateLyricsCaptureInterruptedMorph(_UIAnimatingLabel *label, DateLyricsDisplayMorph *old) {
     NSString *text = label.attributedText.string ?: label.text;
-    if (!old.fillMask || ![old.lineID isEqual:gDateLyricsCurrentPayload[@"lineId"]] ||
-        (![old.text isEqualToString:text] && !gDateLyricsSplitLongLines)) return nil;
+    if ((!old.fillMask && (old.wordTimed || !old.marqueeTrack)) || ![old.lineID isEqual:gDateLyricsCurrentPayload[@"lineId"]] ||
+        ![old.text isEqualToString:DateLyricsWholeLine()] || !DateLyricsPieceOfLine(old.text, text, label).length) return nil;
     DateLyricsDisplayMorph *morph = [DateLyricsDisplayMorph new];
-    morph.label = label; morph.lineID = old.lineID; morph.text = text; morph.interrupted = YES;
+    morph.label = label; morph.lineID = old.lineID; morph.text = old.text; morph.interrupted = YES;
     morph.wordTimed = old.wordTimed;
-    morph.edge = DateLyricsDisplayedMorphEdge(old.fillMask);
+    morph.edge = old.fillMask ? DateLyricsDisplayedMorphEdge(old.fillMask) : 1.0;
+    morph.scale = DateLyricsVisibleScale(old.marqueeTrack.layer);
+    if (old.clip) {
+        CGRect piece = (old.clip.presentationLayer ?: old.clip).frame;
+        morph.clipLeft = CGRectGetMinX(piece); morph.clipRight = CGRectGetMaxX(piece);
+    }
     NSMutableDictionary *laneStarts = [NSMutableDictionary dictionary];
     for (NSString *lane in old.laneMasks) {
         CGFloat velocity = 0;
@@ -3569,23 +4322,28 @@ static DateLyricsDisplayMorph *DateLyricsCaptureInterruptedMorph(_UIAnimatingLab
     UILabel *base = DateLyricsCopyHandoffLabel(source); base.frame = bounds;
     NSMutableAttributedString *dim = [base.attributedText mutableCopy];
     UIColor *baseColor = DateLyricsBaseTextColorForLabel(label);
-    [dim addAttribute:NSForegroundColorAttributeName value:(morph.wordTimed ? [baseColor colorWithAlphaComponent:0.35] : baseColor) range:NSMakeRange(0, dim.length)];
+    [dim addAttribute:NSForegroundColorAttributeName value:(morph.wordTimed ? DateLyricsUnsungColor(baseColor) : baseColor) range:NSMakeRange(0, dim.length)];
     base.attributedText = dim; [track addSubview:base];
     UILabel *filled = DateLyricsCopyHandoffLabel(source); filled.frame = bounds;
     NSMutableAttributedString *bright = [filled.attributedText mutableCopy];
-    [bright addAttribute:NSForegroundColorAttributeName value:DateLyricsBaseTextColorForLabel(label) range:NSMakeRange(0, bright.length)];
+    [bright addAttribute:NSForegroundColorAttributeName value:DateLyricsColorOver(baseColor, morph.wordTimed) range:NSMakeRange(0, bright.length)];
     filled.attributedText = bright;
     CGFloat x = 0, velocity = 0;
     DateLyricsCaptureMarqueeMotion(old.marqueeTrack.layer, &x, &velocity);
     morph.marqueeX = x; morph.marqueeVelocity = velocity;
     CGFloat maskWidth = CGRectGetWidth(old.fillMask.frame);
     CGFloat trackWidth = CGRectGetWidth(bounds);
-    if (trackWidth > 1.0 && fabs(maskWidth - trackWidth) > 0.5)
+    if (old.fillMask && trackWidth > 1.0 && fabs(maskWidth - trackWidth) > 0.5)
         morph.edge = MIN(1.0, MAX(0.0, (morph.edge * maskWidth - morph.marqueeX) / trackWidth));
-    track.layer.transform = CATransform3DMakeTranslation(morph.marqueeX, 0, 0);
+    track.layer.transform = DateLyricsLookTransform(morph.marqueeX, morph.scale);
     [container addSubview:track]; morph.snapshot = container;
     morph.marqueeTrack = track; morph.marqueeFill = filled; morph.capturedMarquee = old.capturedMarquee;
-    DateLyricsDebugLog(@"[DISPLAY:MORPH] reverse-from edge=%.3f x=%.1f", morph.edge, morph.marqueeX);
+    if (old.sung) {
+        [old.sung hold];
+        [track addSubview:old.sung];
+        morph.sung = old.sung;
+        container.clipsToBounds = old.snapshot.clipsToBounds;
+    }
     return morph;
 }
 
@@ -3597,30 +4355,28 @@ static DateLyricsDisplayMorph *DateLyricsCaptureDisplayMorph(_UIAnimatingLabel *
         objc_setAssociatedObject(label, kDateLyricsDisplayMorphKey, interrupted, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return interrupted;
     }
-    if (!label.window || !label.superview ||
+    // the hand-off copies fill and scroll from left to right.
+    if (!label.window || !label.superview || DateLyricsTextIsRightToLeft(label.attributedText.string ?: label.text) ||
         ![objc_getAssociatedObject(label, kDateLyricsLabelShowingLyricKey) boolValue] ||
         [objc_getAssociatedObject(label, kDateLyricsAnimatingTransitionKey) boolValue]) return nil;
     BOOL wordTimed = DateLyricsCurrentLineSupportsFillHandoff();
     UIView *source = objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey) ?: label;
-    // plain line-timed lyrics have no fill to finish or withdraw. marquees
-    // still need their current position captured for the viewport handoff.
-    BOOL wakeMarquee = gDateLyricsAlwaysOnDisplay && gDateLyricsMarqueeEnabled && !gDateLyricsSplitLongLines &&
-        DateLyricsMeasuredLineWidth(label.attributedText.string ?: label.text, label.font) > CGRectGetWidth(label.bounds) + 0.5;
-    if (!wordTimed && source == label && !wakeMarquee) return nil;
+    // a short line without word times looks the same awake and on always-on.
+    NSString *line = DateLyricsWholeLine();
+    BOOL settles = DateLyricsPieceOfLine(line, label.attributedText.string ?: label.text, label).length &&
+        DateLyricsMeasuredLineWidth(line, label.font) > CGRectGetWidth(label.bounds) + 0.5;
+    if (!wordTimed && source == label && !settles) return nil;
     DateLyricsDisplayMorph *morph = [DateLyricsDisplayMorph new];
     morph.label = label;
     morph.lineID = gDateLyricsCurrentPayload[@"lineId"];
     morph.text = label.attributedText.string ?: label.text;
     morph.wordTimed = wordTimed;
-    morph.canSweep = wordTimed && label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight &&
-        !objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey);
-    morph.edge = DateLyricsDisplayedFillEdge(label);
     // freeze the marquee's current glyphs and masks in a separate track.
     // its return translation and finish-fill mask run independently.
     // on lock, a translucent uikit snapshot would let the fully bright aod
     // label shine through unfilled glyphs. hide the live label and finish-fill
     // an explicit frozen glyph copy instead. keep the verified wake path.
-    if (source != label || (wordTimed && label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight))
+    if (source != label || ((wordTimed || settles) && label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight))
         DateLyricsCaptureFillHandoff(morph, label);
     else morph.snapshot = [source snapshotViewAfterScreenUpdates:NO];
     if (!morph.snapshot) return nil;
@@ -3630,6 +4386,64 @@ static DateLyricsDisplayMorph *DateLyricsCaptureDisplayMorph(_UIAnimatingLabel *
     return morph;
 }
 
+// the light of a line that is lit word by word goes on from where it is, as fast as it is, to the end of
+// the line. on waking it goes back to where the song will be. it is the same line with the same soft
+// edge all the way, and the live one takes over from the very same place.
+static BOOL DateLyricsMoveSungLine(DateLyricsDisplayMorph *morph, _UIAnimatingLabel *owner, BOOL enteringAOD,
+    double elapsed, NSTimeInterval duration, CFTimeInterval start) {
+    UILabel *letters = morph.marqueeFill;
+    CGFloat width = CGRectGetWidth(letters.bounds);
+    NSDictionary *payload = DateLyricsWakeFillPayload(letters, elapsed);
+    double rate = MAX(0.0, [gDateLyricsLocalAnchor[@"rate"] doubleValue]), t = elapsed + [payload[@"lead"] doubleValue];
+    DateLyricsSungLine *sung = morph.sung;
+    if (!sung && [payload[@"units"] count]) {
+        sung = [[DateLyricsSungLine alloc] initWithLabel:letters text:letters.attributedText.string font:letters.font units:payload[@"units"]];
+        if (enteringAOD) [sung singAt:t moving:NO jump:YES]; else [sung beginStill];
+        sung.frame = CGRectOffset(sung.frame, CGRectGetMinX(letters.frame), CGRectGetMinY(letters.frame));
+        if (sung) [morph.marqueeTrack addSubview:sung];
+    }
+    if (!sung || width < 1.0) return NO;
+    morph.sung = sung;
+    for (UIView *part in morph.marqueeTrack.subviews) if (part != sung) part.hidden = YES;
+    for (UIView *part in sung.subviews) [part removeFromSuperview];
+    UIColor *color = DateLyricsBaseTextColorForLabel(owner);
+    sung.color = color;
+    UIView *bright = [[UIView alloc] initWithFrame:sung.brightFrame];
+    bright.backgroundColor = DateLyricsColorOver(color, YES);
+    [sung addSubview:bright];
+
+    CGFloat feather = DateLyricsSungFeather(letters.font), all = [sung.heads.lastObject doubleValue];
+    CGFloat from = enteringAOD ? DateLyricsSungHeadAt(sung.units, sung.heads, t) : all, velocity = 0.0;
+    NSDictionary *captured = morph.laneStarts[@"foreground"];
+    CGFloat edge = [captured[@"edge"] doubleValue], soft = [captured[@"soft"] doubleValue];
+    if (edge > soft || soft > 0.9999) { // at the end of the label only the soft side still tells how far it is
+        from = MIN(all, edge > 0.9999 ? soft * width + feather : edge * width);
+        velocity = [captured[@"velocity"] doubleValue] * width;
+    }
+    double later = t + rate * duration;
+    CGFloat to = enteringAOD ? all : DateLyricsSungHeadAt(sung.units, sung.heads, later);
+    CGFloat toVelocity = enteringAOD ? 0.0 : (DateLyricsSungHeadAt(sung.units, sung.heads, later + 0.01 * rate) - to) / 0.01;
+    if (enteringAOD) velocity = MIN(velocity, 3.0 * (to - from) / duration); // never past the end and back
+    CGFloat (^light)(double) = ^CGFloat(double part) { return DateLyricsHandoffCurve(from, to, velocity, toVelocity, duration, part); };
+    CAGradientLayer *mask = [CAGradientLayer layer];
+    mask.frame = bright.bounds;
+    mask.startPoint = CGPointMake(0.0, 0.5); mask.endPoint = CGPointMake(1.0, 0.5);
+    mask.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor];
+    NSMutableArray *values = [NSMutableArray array];
+    for (NSUInteger i = 0; i <= 60; i++) [values addObject:DateLyricsSweepLocations(light(i / 60.0) / width, feather / width, 0.0, 1.0)];
+    mask.locations = values.lastObject;
+    bright.layer.mask = mask;
+    CAKeyframeAnimation *fill = [CAKeyframeAnimation animationWithKeyPath:@"locations"];
+    fill.values = values; fill.duration = duration; fill.calculationMode = kCAAnimationLinear;
+    fill.beginTime = [mask convertTime:start fromLayer:nil];
+    fill.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+    [mask addAnimation:fill forKey:@"DateLyricsMarqueeFinishFill"];
+    morph.laneMasks = @{@"foreground": mask}; morph.fillMask = mask;
+    [sung turnStill:enteringAOD at:t rate:rate start:start takes:duration light:light];
+    return YES;
+}
+
+// lines with overlapping voices, and letters that are not lit one by one.
 static void DateLyricsAnimateHandoffLanes(DateLyricsDisplayMorph *morph, _UIAnimatingLabel *owner,
     BOOL enteringAOD, double elapsed, NSTimeInterval duration, CFTimeInterval start) {
     UILabel *foreground = morph.marqueeFill;
@@ -3643,7 +4457,7 @@ static void DateLyricsAnimateHandoffLanes(DateLyricsDisplayMorph *morph, _UIAnim
             [backgroundRanges addObject:[NSValue valueWithRange:range]];
     }
     NSMutableDictionary *masks = [NSMutableDictionary dictionary];
-    UIColor *color = DateLyricsBaseTextColorForLabel(owner);
+    UIColor *color = DateLyricsColorOver(DateLyricsBaseTextColorForLabel(owner), morph.wordTimed);
     for (NSString *lane in backgroundRanges.count ? @[@"foreground",@"background"] : @[@"foreground"]) {
         BOOL background = [lane isEqual:@"background"];
         UILabel *filled = background ? DateLyricsCopyHandoffLabel(foreground) : foreground;
@@ -3670,6 +4484,7 @@ static void DateLyricsAnimateHandoffLanes(DateLyricsDisplayMorph *morph, _UIAnim
         CGFloat endVelocity = enteringAOD ? 0.0 : MAX(0.0,
             (DateLyricsPredictedLaneEdge(filled, lane, elapsed, duration + 0.01) - end) / 0.01);
         CGFloat feather = MIN(8.0 / MAX(1.0, CGRectGetWidth(filled.bounds)), 0.08);
+        if (complete[@"units"] && !background) feather = DateLyricsSungFeather(filled.font) / MAX(1.0, CGRectGetWidth(filled.bounds));
         CGFloat endSoft = enteringAOD ? 1.0 : MAX(0.0, end - feather);
         CAGradientLayer *mask = [CAGradientLayer layer]; mask.frame = filled.bounds;
         mask.startPoint = CGPointMake(0,0.5); mask.endPoint = CGPointMake(1,0.5);
@@ -3690,8 +4505,6 @@ static void DateLyricsAnimateHandoffLanes(DateLyricsDisplayMorph *morph, _UIAnim
         [mask addAnimation:fill forKey:@"DateLyricsMarqueeFinishFill"];
         masks[lane] = mask;
         if (!background) morph.fillMask = mask;
-        DateLyricsDebugLog(@"[DISPLAY:FILL] lane=%@ direction=%@ start=%.4f soft=%.4f speed=%.4f end=%.4f duration=%.3f",
-            lane, enteringAOD ? @"fill" : @"backfill", edge, soft, velocity, end, duration);
     }
     morph.laneMasks = masks;
 }
@@ -3702,66 +4515,14 @@ static void DateLyricsStartDisplayMorph(DateLyricsDisplayMorph *morph, BOOL ente
     if (!label.window || !label.superview) { DateLyricsCancelDisplayMorph(label); return; }
     id lineID = gDateLyricsCurrentPayload[@"lineId"];
     NSString *text = label.attributedText.string ?: label.text;
-    BOOL splitGeometryChanged = gDateLyricsSplitLongLines && ![morph.text isEqualToString:text];
-    if (![morph.lineID isEqual:lineID] || (![morph.text isEqualToString:text] && !splitGeometryChanged)) {
+    NSRange piece = DateLyricsPieceOfLine(morph.text, text, label);
+    if (![morph.lineID isEqual:lineID] || !piece.length) {
         DateLyricsCancelDisplayMorph(label);
         objc_setAssociatedObject(label, kDateLyricsRenderCacheKey, nil, OBJC_ASSOCIATION_ASSIGN);
         [label _amlApplyCurrentLyric]; return;
     }
-    if (!morph.interrupted && !enteringAOD && !splitGeometryChanged &&
-        gDateLyricsMarqueeEnabled && !gDateLyricsSplitLongLines &&
-        DateLyricsMeasuredLineWidth(text, label.font) > CGRectGetWidth(label.bounds) + 0.5) {
-        // wake uses one full-width track, so scrolling and word backfill share
-        // glyph coordinates. start at the parked tail or the new line's prefix.
-        CGFloat fullWidth = DateLyricsMeasuredLineWidth(text, label.font);
-        UIView *bridge = [[UIView alloc] initWithFrame:label.frame]; bridge.clipsToBounds = YES;
-        UIView *track = [[UIView alloc] initWithFrame:CGRectMake(0, 0, fullWidth, CGRectGetHeight(label.bounds))];
-        UILabel *base = DateLyricsCopyHandoffLabel(label); base.frame = track.bounds;
-        base.textAlignment = NSTextAlignmentLeft; base.lineBreakMode = NSLineBreakByClipping;
-        UIColor *baseColor = DateLyricsBaseTextColorForLabel(label);
-        NSMutableAttributedString *dim = [base.attributedText mutableCopy];
-        [dim addAttribute:NSForegroundColorAttributeName value:(morph.wordTimed ? [baseColor colorWithAlphaComponent:0.35] : baseColor) range:NSMakeRange(0, dim.length)];
-        base.attributedText = dim; [track addSubview:base];
-        UILabel *filled = DateLyricsCopyHandoffLabel(base); filled.frame = track.bounds;
-        NSMutableAttributedString *bright = [filled.attributedText mutableCopy];
-        [bright addAttribute:NSForegroundColorAttributeName value:baseColor range:NSMakeRange(0, bright.length)];
-        filled.attributedText = bright;
-        morph.marqueeX = DateLyricsAODTailMatchesCurrentLine() ? -MAX(0, fullWidth - CGRectGetWidth(label.bounds)) : 0;
-        track.layer.transform = CATransform3DMakeTranslation(morph.marqueeX, 0, 0);
-        [bridge addSubview:track]; morph.snapshot = bridge;
-        morph.marqueeTrack = track; morph.marqueeFill = filled;
-        morph.capturedMarquee = YES; morph.edge = 1.0;
-    }
-    UIView *splitOutgoing = nil, *splitIncoming = nil;
-    if (!morph.interrupted && !enteringAOD && splitGeometryChanged) {
-        // aod owns the whole line; awake owns the live split segment. bridge
-        // those layouts, then withdraw the full segment to its current word.
-        UIView *old = morph.snapshot;
-        [morph.marqueeTrack addSubview:morph.marqueeFill];
-        UIView *bridge = [[UIView alloc] initWithFrame:label.frame];
-        UILabel *segment = DateLyricsCopyHandoffLabel(label);
-        segment.frame = bridge.bounds;
-        NSMutableAttributedString *bright = [segment.attributedText mutableCopy];
-        [bright addAttribute:NSForegroundColorAttributeName value:DateLyricsBaseTextColorForLabel(label) range:NSMakeRange(0, bright.length)];
-        segment.attributedText = bright;
-        UIView *track = [[UIView alloc] initWithFrame:bridge.bounds];
-        UILabel *base = DateLyricsCopyHandoffLabel(segment);
-        NSMutableAttributedString *dim = [bright mutableCopy];
-        [dim addAttribute:NSForegroundColorAttributeName value:[DateLyricsBaseTextColorForLabel(label) colorWithAlphaComponent:0.35] range:NSMakeRange(0, dim.length)];
-        base.attributedText = dim; [track addSubview:base];
-        [bridge addSubview:track];
-        old.frame = bridge.bounds; [bridge addSubview:old];
-        splitOutgoing = old; splitIncoming = track;
-        morph.snapshot = bridge;
-        morph.marqueeTrack = track; morph.marqueeFill = segment;
-        morph.capturedMarquee = NO; morph.marqueeX = 0; morph.marqueeVelocity = 0;
-        morph.laneStarts = nil;
-        morph.canSweep = morph.wordTimed;
-        morph.text = text;
-    }
+    morph.shown = text;
     CGFloat width = CGRectGetWidth(label.bounds);
-    BOOL sweep = morph.canSweep && width > 1.0 &&
-        fabs(CGRectGetWidth(morph.snapshot.bounds) - width) < 0.5;
     CFTimeInterval handoffStart = CACurrentMediaTime();
     NSTimeInterval duration = DateLyricsDisplayHandoffDuration(morph.deadline, handoffStart);
     double startElapsed = DateLyricsCurrentRenderElapsed();
@@ -3775,76 +4536,75 @@ static void DateLyricsStartDisplayMorph(DateLyricsDisplayMorph *morph, BOOL ente
     morph.deadline = handoffStart + duration;
     morph.trackID = [gDateLyricsLocalAnchor[@"trackId"] integerValue];
     morph.enteringAOD = enteringAOD;
-    if (splitOutgoing) DateLyricsReplaceHandoffLayout(splitOutgoing, splitIncoming, MIN(0.15, duration), handoffStart);
     morph.snapshot.frame = label.frame;
     [label.superview insertSubview:morph.snapshot aboveSubview:label];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (morph.marqueeTrack) {
         label.alpha = 0.0;
-        // move and fill the same frozen glyph track through the full handoff.
-        // aod holds the ending viewport, so no ellipsis landing is needed.
-        CGFloat endX = enteringAOD && morph.capturedMarquee
-            ? -MAX(0.0, CGRectGetWidth(morph.marqueeTrack.bounds) - CGRectGetWidth(morph.snapshot.bounds)) : morph.marqueeX;
+        // move, resize and fill the same frozen glyph track through the full handoff. it ends exactly as
+        // the line then stays, so nothing has to be swapped.
+        CGFloat whole = CGRectGetWidth(morph.marqueeTrack.bounds), fromScale = morph.scale ?: 1;
+        BOOL lineScrolls = !enteringAOD && piece.length == morph.text.length;
+        DateLyricsLineLook look = {morph.marqueeX, 1, 0, whole};
+        if (morph.capturedMarquee) {
+            look = DateLyricsLookForPiece(morph.text, piece, label.font, width, label.textAlignment);
+            if (!enteringAOD && piece.length == morph.text.length) look = (DateLyricsLineLook){0, 1, 0, whole};
+        }
+        CGFloat endX = look.x;
         // fill and marquee forecast using the same display-transition window.
         NSTimeInterval returnDuration = duration;
         double rate = MAX(0.0, [gDateLyricsLocalAnchor[@"rate"] doubleValue]);
         double lineBegin = [gDateLyricsCurrentPayload[@"lineBegin"] doubleValue];
-        double timeline = MAX(0.0, [gDateLyricsCurrentPayload[@"lineEnd"] doubleValue] - lineBegin);
+        double timeline = DateLyricsScrollDuration(gDateLyricsCurrentPayload);
         double entryPhase = startElapsed - lineBegin;
         CGFloat overflow = MAX(0, CGRectGetWidth(morph.marqueeTrack.bounds) - CGRectGetWidth(morph.snapshot.bounds));
         double hold = DateLyricsMarqueeHoldForLine(timeline, overflow);
-        BOOL wakeScroll = !enteringAOD && morph.capturedMarquee && timeline > 0;
+        BOOL wakeScroll = lineScrolls && morph.capturedMarquee && timeline > 0;
         UIView *parked = objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey); parked.hidden = YES;
         CAKeyframeAnimation *scroll = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
-        NSMutableArray *positions = [NSMutableArray array];
+        NSMutableArray *positions = [NSMutableArray array], *sizes = [NSMutableArray array];
+        // a scrolling line stays inside its ends. a piece may stand a bit outside of them.
+        CGFloat inside = MIN(0, MAX(-overflow, morph.marqueeX)), outside = morph.marqueeX - inside;
         for (NSUInteger i = 0; i <= 90; i++) {
-            double phase = (double)i/90;
-            CGFloat x = wakeScroll ? DateLyricsMarqueeWakePhaseX(phase, entryPhase, timeline, hold, overflow, rate, morph.marqueeX, morph.marqueeVelocity, returnDuration)
-                : (enteringAOD
-                    ? DateLyricsMarqueeLockX(morph.marqueeX, endX, morph.marqueeVelocity, returnDuration, phase, overflow)
-                    : DateLyricsMarqueeContinuationX(morph.marqueeX, endX, 0, returnDuration, phase));
+            double phase = (double)i/90, blend = phase * phase * (3 - 2 * phase);
+            CGFloat x = wakeScroll ? DateLyricsMarqueeWakePhaseX(phase, entryPhase, timeline, hold, overflow, rate, inside, morph.marqueeVelocity, returnDuration) + outside * (1 - blend)
+                : DateLyricsSettleX(morph.marqueeX, endX, enteringAOD ? morph.marqueeVelocity : 0, returnDuration, phase);
             [positions addObject:@(x)];
+            [sizes addObject:@(fromScale + (look.scale - fromScale) * blend)];
         }
         endX = [positions.lastObject doubleValue];
         scroll.values = positions; scroll.duration = returnDuration; scroll.calculationMode = kCAAnimationLinear;
         scroll.beginTime = [morph.marqueeTrack.layer convertTime:handoffStart fromLayer:nil];
-        morph.marqueeTrack.layer.transform = CATransform3DMakeTranslation(endX, 0, 0);
+        morph.marqueeTrack.layer.transform = DateLyricsLookTransform(endX, look.scale);
         [morph.marqueeTrack.layer addAnimation:scroll forKey:@"DateLyricsMarqueeToEnd"];
-        DateLyricsDebugLog(@"[DISPLAY:MARQUEE] continue x=%.2f velocity=%.2f end=%.2f", morph.marqueeX, morph.marqueeVelocity, endX);
-        if (morph.wordTimed) DateLyricsAnimateHandoffLanes(morph, label, enteringAOD, startElapsed, duration, handoffStart);
-        else morph.marqueeFill.hidden = YES;
-        if (enteringAOD && splitGeometryChanged) {
-            // use the actual post-mode-switch uilabel layout: its width,
-            // alignment and native tail ellipsis exactly match the final aod
-            // label. replace via complementary clips before revealing it,
-            // rather than fading two overlapping text layouts.
-            UILabel *landing = DateLyricsCopyHandoffLabel(label);
-            landing.frame = morph.snapshot.bounds;
-            [morph.snapshot addSubview:landing];
-            NSTimeInterval settleDuration = MIN(0.25, duration);
-            CFTimeInterval settleStart = handoffStart + duration - settleDuration;
-            DateLyricsReplaceHandoffLayout(morph.marqueeTrack, landing, settleDuration, settleStart);
-
+        if (fabs(look.scale - fromScale) > 0.001) {
+            CAKeyframeAnimation *resize = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+            resize.values = sizes; resize.duration = returnDuration; resize.calculationMode = kCAAnimationLinear;
+            resize.beginTime = scroll.beginTime;
+            [morph.marqueeTrack.layer addAnimation:resize forKey:@"DateLyricsSettleSize"];
         }
-    } else if (sweep) {
-        CGFloat feather = MIN(8.0 / width, 0.08);
-        CGFloat start = enteringAOD ? morph.edge : 1.0;
-        CGFloat end = enteringAOD ? 1.0 : DateLyricsPredictedWakeFillEdge(label, startElapsed, duration);
-        CAGradientLayer *mask = [CAGradientLayer layer];
-        mask.frame = morph.snapshot.bounds;
-        mask.startPoint = CGPointMake(0.0, 0.5); mask.endPoint = CGPointMake(1.0, 0.5);
-        mask.colors = enteringAOD
-            ? @[(id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor]
-            : @[(id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor];
-        NSArray *from = @[@0, @(MAX(0.0, start - feather)), @(start), @1];
-        NSArray *to = @[@0, @(MAX(0.0, end - feather)), @(end), @1];
-        mask.locations = to; morph.snapshot.layer.mask = mask; morph.fillMask = mask;
-        CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"locations"];
-        animation.fromValue = from; animation.toValue = to; animation.duration = duration;
-        animation.beginTime = [mask convertTime:handoffStart fromLayer:nil];
-        animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        [mask addAnimation:animation forKey:@"DateLyricsDisplayMorph"];
+        // only a piece shows at one of the ends: open up to the rest of the line, or close again.
+        CGFloat fromLeft = morph.clipRight > 0 ? morph.clipLeft : 0, fromRight = morph.clipRight > 0 ? morph.clipRight : whole;
+        if (fromLeft > 0.5 || fromRight < whole - 0.5 || look.left > 0.5 || look.right < whole - 0.5) {
+            CALayer *clip = [CALayer layer];
+            clip.backgroundColor = UIColor.blackColor.CGColor;
+            CGFloat high = CGRectGetHeight(morph.marqueeTrack.bounds) * 3;
+            clip.frame = CGRectMake(look.left, -high / 3, look.right - look.left, high);
+            morph.marqueeTrack.layer.mask = clip; morph.clip = clip;
+            NSDictionary *ends = @{@"position.x": @[@((fromLeft + fromRight) / 2), @((look.left + look.right) / 2)],
+                                   @"bounds.size.width": @[@(fromRight - fromLeft), @(look.right - look.left)]};
+            for (NSString *path in ends) {
+                CABasicAnimation *open = [CABasicAnimation animationWithKeyPath:path];
+                open.fromValue = ends[path][0]; open.toValue = ends[path][1]; open.duration = returnDuration;
+                open.beginTime = [clip convertTime:handoffStart fromLayer:nil];
+                open.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+                [clip addAnimation:open forKey:path];
+            }
+        }
+        if (!morph.wordTimed) morph.marqueeFill.hidden = YES;
+        else if (!DateLyricsMoveSungLine(morph, label, enteringAOD, startElapsed, duration, handoffStart))
+            DateLyricsAnimateHandoffLanes(morph, label, enteringAOD, startElapsed, duration, handoffStart);
     } else if (morph.wordTimed) {
         morph.snapshot.layer.opacity = 0.0;
         CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"opacity"];
@@ -3859,7 +4619,6 @@ static void DateLyricsStartDisplayMorph(DateLyricsDisplayMorph *morph, BOOL ente
         parked.hidden = YES;
     }
     [CATransaction commit];
-    DateLyricsDebugLog(@"[DISPLAY:MORPH] direction=%@ sweep=%d duration=%.2f marqueeReturn=%d", enteringAOD ? @"fill" : @"unfill", sweep, duration, morph.marqueeTrack != nil);
     __weak _UIAnimatingLabel *weakLabel = label;
     NSTimeInterval completionDelay = MAX(0.0, handoffStart + duration - CACurrentMediaTime());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(completionDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -3868,6 +4627,11 @@ static void DateLyricsStartDisplayMorph(DateLyricsDisplayMorph *morph, BOOL ente
         CGFloat rejoinX = morph.marqueeX, rejoinVelocity = 0;
         if (morph.marqueeTrack) DateLyricsCaptureMarqueeMotion(morph.marqueeTrack.layer, &rejoinX, &rejoinVelocity);
         if (!gDateLyricsAlwaysOnDisplay) DateLyricsStopMarquee(current);
+        // what was sung is up already, so the live line is made again with its syllables up.
+        if (!gDateLyricsAlwaysOnDisplay && morph.sung) {
+            DateLyricsRemoveProgressOverlay(current);
+            objc_setAssociatedObject(current, kDateLyricsSungLineIdKey, objc_getAssociatedObject(current, @selector(previousLineId)) ?: morph.lineID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         DateLyricsCancelDisplayMorph(current);
         objc_setAssociatedObject(current, kDateLyricsRenderCacheKey, nil, OBJC_ASSOCIATION_ASSIGN);
         if (!gDateLyricsAlwaysOnDisplay && [gDateLyricsLocalAnchor[@"rate"] doubleValue] > 0.0 &&
@@ -3888,17 +4652,16 @@ static void DateLyricsContinueDisplayMorph(_UIAnimatingLabel *label, CFTimeInter
     BOOL wordTimed = DateLyricsCurrentLineSupportsFillHandoff();
     NSString *text = label.attributedText.string ?: label.text;
     CGFloat viewport = CGRectGetWidth(label.bounds);
-    BOOL scrolling = gDateLyricsMarqueeEnabled && !gDateLyricsSplitLongLines &&
-        label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight &&
+    BOOL scrolling = label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight &&
         DateLyricsMeasuredLineWidth(text, label.font) > viewport + 0.5;
-    if (!text.length || viewport <= 1 || (!wordTimed && !scrolling) ||
+    if (!text.length || viewport <= 1 || (!wordTimed && !scrolling) || DateLyricsTextIsRightToLeft(text) ||
         label.effectiveUserInterfaceLayoutDirection != UIUserInterfaceLayoutDirectionLeftToRight) return;
     DateLyricsCancelLabelTransition(label);
     DateLyricsDisplayMorph *morph = [DateLyricsDisplayMorph new];
     morph.label = label; morph.lineID = gDateLyricsCurrentPayload[@"lineId"];
     morph.text = text; morph.wordTimed = wordTimed; morph.interrupted = YES;
     morph.deadline = deadline; morph.capturedMarquee = scrolling;
-    UIView *bridge = [[UIView alloc] initWithFrame:label.frame]; bridge.clipsToBounds = YES;
+    UIView *bridge = [[UIView alloc] initWithFrame:label.frame]; bridge.clipsToBounds = scrolling;
     CGRect bounds = label.bounds;
     if (scrolling) bounds.size.width = DateLyricsMeasuredLineWidth(text, label.font);
     UIView *track = [[UIView alloc] initWithFrame:bounds];
@@ -3907,11 +4670,11 @@ static void DateLyricsContinueDisplayMorph(_UIAnimatingLabel *label, CFTimeInter
     UIColor *color = DateLyricsBaseTextColorForLabel(label);
     NSMutableAttributedString *dim = [base.attributedText mutableCopy];
     if (!dim) dim = [[NSMutableAttributedString alloc] initWithString:text];
-    [dim addAttribute:NSForegroundColorAttributeName value:(wordTimed ? [color colorWithAlphaComponent:0.35] : color) range:NSMakeRange(0, dim.length)];
+    [dim addAttribute:NSForegroundColorAttributeName value:(wordTimed ? DateLyricsUnsungColor(color) : color) range:NSMakeRange(0, dim.length)];
     base.attributedText = dim; [track addSubview:base];
     UILabel *filled = DateLyricsCopyHandoffLabel(base); filled.frame = track.bounds;
     NSMutableAttributedString *bright = [dim mutableCopy];
-    [bright addAttribute:NSForegroundColorAttributeName value:color range:NSMakeRange(0, bright.length)];
+    [bright addAttribute:NSForegroundColorAttributeName value:DateLyricsColorOver(color, wordTimed) range:NSMakeRange(0, bright.length)];
     filled.attributedText = bright;
     [bridge addSubview:track]; morph.snapshot = bridge;
     morph.marqueeTrack = track; morph.marqueeFill = filled;
@@ -3926,11 +4689,13 @@ static void DateLyricsContinueDisplayMorph(_UIAnimatingLabel *label, CFTimeInter
         morph.laneStarts = lanes;
         morph.edge = [lanes[@"foreground"][@"edge"] doubleValue];
     }
+    morph.scale = 1;
     if (gDateLyricsAlwaysOnDisplay && scrolling) {
-        // this line now completes its own journey to the tail. later, ordinary
-        // aod lines still start at the prefix as before.
-        gDateLyricsAODTailLine = morph.lineID;
-        gDateLyricsAODTailTrack = [gDateLyricsLocalAnchor[@"trackId"] integerValue];
+        // a new line on the way into always-on is there in its final size at once.
+        DateLyricsLineLook look = DateLyricsLookForPiece(text, NSMakeRange(0, text.length), label.font, viewport, label.textAlignment);
+        morph.marqueeX = look.x; morph.scale = look.scale;
+        base.adjustsFontSizeToFitWidth = filled.adjustsFontSizeToFitWidth = NO;
+        track.layer.transform = DateLyricsLookTransform(look.x, look.scale);
     }
     objc_setAssociatedObject(label, kDateLyricsDisplayMorphKey, morph, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DateLyricsRemoveProgressOverlay(label);
@@ -3963,6 +4728,17 @@ static NSUInteger DateLyricsBeginLabelTransition(_UIAnimatingLabel *label) {
     return generation;
 }
 
+// the copy that moves in or out of always-on takes a new color too.
+static const void *kDateLyricsReturningKey = &kDateLyricsReturningKey;
+static void DateLyricsRecolorDisplayMorph(_UIAnimatingLabel *label) {
+    DateLyricsDisplayMorph *morph = objc_getAssociatedObject(label, kDateLyricsDisplayMorphKey);
+    for (UILabel *part in morph.marqueeTrack.subviews)
+        if ([part isKindOfClass:UILabel.class] && part.attributedText.length)
+            part.attributedText = DateLyricsRecolored(part.attributedText, DateLyricsBaseTextColorForLabel(label));
+    morph.sung.color = DateLyricsBaseTextColorForLabel(label);
+    for (UIView *bright in morph.sung.subviews) bright.backgroundColor = DateLyricsColorOver(DateLyricsBaseTextColorForLabel(label), YES);
+}
+
 static void DateLyricsSynchronizeOwnerVisibility(_UIAnimatingLabel *label) {
     if (![label isKindOfClass:UILabel.class]) return;
     UIView *container = objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey);
@@ -3970,7 +4746,17 @@ static void DateLyricsSynchronizeOwnerVisibility(_UIAnimatingLabel *label) {
     label.alpha = [container isKindOfClass:UIView.class] || handoff.marqueeTrack ? 0.0 : 1.0;
 }
 
+/// a lyric that was making room for the date or the widget is gone at once.
+static void DateLyricsDropReturning(_UIAnimatingLabel *label) {
+    UIView *leaving = objc_getAssociatedObject(label, kDateLyricsReturningKey);
+    if (!leaving) return;
+    [((UIView *)objc_getAssociatedObject(leaving, kDateLyricsReturningKey)).layer removeAllAnimations];
+    [leaving removeFromSuperview];
+    objc_setAssociatedObject(label, kDateLyricsReturningKey, nil, OBJC_ASSOCIATION_ASSIGN);
+}
+
 static void DateLyricsCancelLabelTransition(_UIAnimatingLabel *label) {
+    DateLyricsDropReturning(label);
     UIView *outgoing = objc_getAssociatedObject(label, kDateLyricsOutgoingSnapshotKey);
     BOOL active = [objc_getAssociatedObject(label, kDateLyricsAnimatingTransitionKey) boolValue];
     if (!active && !outgoing && !objc_getAssociatedObject(label, kDateLyricsFrozenFrameKey)) return;
@@ -4000,7 +4786,6 @@ static void DateLyricsFinishLabelTransitionAfterDelay(_UIAnimatingLabel *label, 
         UIView *outgoingSnapshot = objc_getAssociatedObject(strongLabel, kDateLyricsOutgoingSnapshotKey);
         [outgoingSnapshot removeFromSuperview];
         objc_setAssociatedObject(strongLabel, kDateLyricsOutgoingSnapshotKey, nil, OBJC_ASSOCIATION_ASSIGN);
-        [strongLabel.layer removeAnimationForKey:@"DateLyricsLineTransition"];
 
         strongLabel.transform = CGAffineTransformIdentity;
         objc_setAssociatedObject(strongLabel, kDateLyricsAnimatingTransitionKey, nil, OBJC_ASSOCIATION_ASSIGN);
@@ -4008,7 +4793,7 @@ static void DateLyricsFinishLabelTransitionAfterDelay(_UIAnimatingLabel *label, 
         objc_setAssociatedObject(strongLabel, kDateLyricsFrozenFrameKey, nil, OBJC_ASSOCIATION_ASSIGN);
         [strongLabel setNeedsLayout];
         if ([strongLabel respondsToSelector:@selector(_amlApplyCurrentLyric)]) {
-            DateLyricsForceApplyDateLabel(strongLabel, DateLyricsCacheInvalidationReasonTransitionCompletion);
+            DateLyricsForceApplyDateLabel(strongLabel);
         }
 
         DateLyricsSynchronizeOwnerVisibility(strongLabel);
@@ -4034,12 +4819,46 @@ static NSComparisonResult DateLyricsCompareLineIdentity(id leftIdentity, id righ
     return leftSegment < rightSegment ? NSOrderedAscending : NSOrderedDescending;
 }
 
+// takes a moving line away from its label, to let it go by itself. to leave, what is left of its light
+// comes in quickly and its syllables sink back. otherwise it stays just as it is.
+static DateLyricsSungLine *DateLyricsTakeSungLine(_UIAnimatingLabel *label, BOOL fill) {
+    DateLyricsSungLine *sung = DateLyricsSungLineForLabel(label);
+    if (!sung) return nil;
+    for (DateLyricsProgressOverlaySlot *slot in objc_getAssociatedObject(label, kDateLyricsProgressSlotPoolKey)) {
+        if (slot.sungLine != sung || slot.overlayLabel.hidden) continue;
+        NSArray *from = DateLyricsDisplayedProgressLocations(slot.maskLayer), *to = @[@0.0, @1.0, @1.0, @1.0];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [slot.maskLayer removeAllAnimations];
+        slot.maskLayer.locations = fill ? to : from;
+        if (fill && from.count == 4 && ![from isEqual:to]) {
+            CABasicAnimation *finish = [CABasicAnimation animationWithKeyPath:@"locations"];
+            finish.fromValue = from;
+            finish.toValue = to;
+            finish.duration = 0.25;
+            finish.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+            [slot.maskLayer addAnimation:finish forKey:@"DateLyricsOutgoingFill"];
+        }
+        [CATransaction commit];
+    }
+    if (fill) [sung leave]; else [sung hold];
+    objc_setAssociatedObject(label, kDateLyricsProgressSlotPoolKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    return sung;
+}
+
 // a live stand-in for the outgoing line, used instead of a still snapshot whenever a progressive
 // fill is mid-sweep: a copy of the label text plus a copy of each active overlay and mask, with
 // every mask carried on to the end of its word. covers foreground syllables and ad-lib lanes
 // alike (each lane is its own overlay slot). returns nil when there is nothing mid-fill, in
 // which case the plain snapshot is exactly right.
 static UIView *DateLyricsBuildOutgoingFillReplica(_UIAnimatingLabel *label) {
+    DateLyricsSungLine *sung = DateLyricsTakeSungLine(label, YES);
+    if (sung) {
+        UIView *home = [[UIView alloc] initWithFrame:label.frame];
+        home.userInteractionEnabled = NO;
+        [home addSubview:sung];
+        return home;
+    }
     NSArray<DateLyricsProgressOverlaySlot *> *pool = objc_getAssociatedObject(label, kDateLyricsProgressSlotPoolKey);
     NSMutableArray<DateLyricsProgressOverlaySlot *> *live = [NSMutableArray array];
     for (DateLyricsProgressOverlaySlot *slot in pool) {
@@ -4104,10 +4923,66 @@ static UIView *DateLyricsBuildOutgoingFillReplica(_UIAnimatingLabel *label) {
             finish.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
             finish.fillMode = kCAFillModeBoth;
             finish.removedOnCompletion = NO;
+            DateLyricsLimitFrameRate(finish, ([target[2] doubleValue] - [from[2] doubleValue]) / remaining * CGRectGetWidth(mask.bounds));
             [mask addAnimation:finish forKey:@"DateLyricsOutgoingFill"];
         }
     }
     return container;
+}
+
+/// plays a line change in the place of `spot`. `room` is how long it may take. returns how long it takes.
+static NSTimeInterval DateLyricsRunLineChange(UIView *outgoing, UIView *targetView, UILabel *spot, double gap, double room, BOOL reverseDirection) {
+    CGFloat height = CGRectGetHeight(spot.bounds);
+    if (DateLyricsSmallLineStays(spot)) height *= DateLyricsAdlibWay; // the next line does not come through it
+    return DateLyricsPlayLineChange(outgoing, targetView, height, spot.font.pointSize, gap, room, reverseDirection, gDateLyricsScrubbing);
+}
+
+// what stood in the place of the lyrics leaves it like a line before them would.
+static const void *kDateLyricsLeavingDateKey = &kDateLyricsLeavingDateKey;
+static const void *kDateLyricsSeenSinceKey = &kDateLyricsSeenSinceKey;
+
+/// only what people have been looking at moves. a lock screen that just appeared shows the lyrics at once.
+static BOOL DateLyricsPlaceIsWatched(UIView *view) {
+    if (!view.window || !DateLyricsTransitionsAvailable() || !DateLyricsRenderingActive() || gDateLyricsAlwaysOnDisplay ||
+        gDateLyricsDisplayWakeInProgress || gDateLyricsScrubbing || !gDateLyricsCoverSheetVisible) return NO;
+    NSTimeInterval now = DateLyricsMonotonicTime();
+    UIView *place = DateLyricsFindAncestorDateView(view) ?: view;
+    NSNumber *since = objc_getAssociatedObject(place, kDateLyricsSeenSinceKey);
+    if (!since || now - since.doubleValue < 0.6 || now - gDateLyricsCoverSheetSince < 0.6) return NO;
+    // ios can show this through a mirror of it, with the original above it hidden.
+    // a line that scrolls is drawn by its own view, with the label out of sight.
+    return !view.hidden && !place.hidden && (view.alpha > 0.01 || objc_getAssociatedObject(view, kDateLyricsMarqueeContainerKey));
+}
+
+static UIView *DateLyricsCopyOfPlace(UIView *view, _UIAnimatingLabel *label) {
+    if (!DateLyricsPlaceIsWatched(view)) return nil;
+    // it may only just be coming back itself. then the lyric before is still the one that leaves.
+    CGFloat seen = objc_getAssociatedObject(label, kDateLyricsReturningKey) ? view.layer.presentationLayer.opacity : 1.0;
+    UIView *copy = seen < 0.5 ? [UIView new] : [view snapshotViewAfterScreenUpdates:NO];
+    copy.frame = view.frame;
+    copy.alpha = seen;
+    copy.userInteractionEnabled = NO;
+    return copy;
+}
+
+/// the date, or the widget in its place, comes back the way the next line would.
+static void DateLyricsBringBack(UIView *place, _UIAnimatingLabel *label, UIView *outgoing) {
+    if (!outgoing || !place.superview) return;
+    outgoing.userInteractionEnabled = NO;
+    [objc_getAssociatedObject(label, kDateLyricsReturningKey) removeFromSuperview];
+    [place.superview insertSubview:outgoing belowSubview:place];
+    // not kept as an outgoing line: the date is laid out several times now, and each time clears those.
+    objc_setAssociatedObject(label, kDateLyricsReturningKey, outgoing, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(outgoing, kDateLyricsReturningKey, place, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSTimeInterval duration = DateLyricsRunLineChange(outgoing, place, label, 0.0, HUGE_VAL, NO);
+    __weak UIView *leaving = outgoing;
+    __weak UILabel *weakLabel = label;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [leaving removeFromSuperview];
+        UILabel *strongLabel = weakLabel;
+        if (strongLabel && objc_getAssociatedObject(strongLabel, kDateLyricsReturningKey) == leaving)
+            objc_setAssociatedObject(strongLabel, kDateLyricsReturningKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    });
 }
 
 static void DateLyricsAnimateLabelTransition(_UIAnimatingLabel *label, NSString *previousDisplayText, NSString *displayText, NSAttributedString *attrDisplayText, BOOL reverseDirection, BOOL willMarquee, CGFloat marqueeOverflow, NSDictionary *marqueePayload, id marqueeLineId) {
@@ -4117,19 +4992,18 @@ static void DateLyricsAnimateLabelTransition(_UIAnimatingLabel *label, NSString 
         return;
     }
 
-    NSTimeInterval duration = MAX(0.0, gDateLyricsTransitionDuration);
     if (!DateLyricsTransitionsAvailable() || gDateLyricsDisplayWakeInProgress ||
-        objc_getAssociatedObject(label, kDateLyricsDisplayMorphKey) || duration <= 0.0 || previousDisplayText.length == 0) {
+        objc_getAssociatedObject(label, kDateLyricsDisplayMorphKey) || previousDisplayText.length == 0) {
         DateLyricsCancelLabelTransition(label);
         DateLyricsStopMarquee(label);
         [label.layer removeAllAnimations];
         label.alpha = 1.0;
         label.transform = CGAffineTransformIdentity;
+        objc_setAssociatedObject(label, kDateLyricsLeavingDateKey, nil, OBJC_ASSOCIATION_ASSIGN);
         objc_setAssociatedObject(label, kDateLyricsAnimatingTransitionKey, nil, OBJC_ASSOCIATION_ASSIGN);
         DateLyricsApplyLabelContent(label, displayText, attrDisplayText, YES);
         if (willMarquee) {
-            BOOL didRebuild = NO;
-            if (DateLyricsStartMarquee(label, marqueeOverflow, marqueePayload, &didRebuild)) {
+            if (DateLyricsStartMarquee(label, marqueeOverflow, marqueePayload)) {
                 objc_setAssociatedObject(label, kDateLyricsMarqueeLineIdKey, marqueeLineId, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 objc_setAssociatedObject(label, kDateLyricsMarqueeAnchorGenerationKey, @(gDateLyricsAnchorGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
@@ -4144,6 +5018,11 @@ static void DateLyricsAnimateLabelTransition(_UIAnimatingLabel *label, NSString 
     UIView *outgoingSnapshot = DateLyricsDetachMarquee(label);
     NSUInteger generation = DateLyricsBeginLabelTransition(label);
 
+    UIView *leavingDate = objc_getAssociatedObject(label, kDateLyricsLeavingDateKey);
+    if (leavingDate) {
+        outgoingSnapshot = leavingDate;
+        objc_setAssociatedObject(label, kDateLyricsLeavingDateKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
     if (!outgoingSnapshot) {
         // a mid-fill line is carried on by a live copy so its fill keeps sweeping to the end of
         // the word as it leaves; otherwise a plain still snapshot is exactly right.
@@ -4170,8 +5049,7 @@ static void DateLyricsAnimateLabelTransition(_UIAnimatingLabel *label, NSString 
 
     // 3. build the incoming marquee (now using the new line's text).
     if (willMarquee) {
-        BOOL didRebuild = NO;
-        if (DateLyricsStartMarquee(label, marqueeOverflow, marqueePayload, &didRebuild)) {
+        if (DateLyricsStartMarquee(label, marqueeOverflow, marqueePayload)) {
             objc_setAssociatedObject(label, kDateLyricsMarqueeLineIdKey, marqueeLineId, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(label, kDateLyricsMarqueeAnchorGenerationKey, @(gDateLyricsAnchorGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -4179,72 +5057,14 @@ static void DateLyricsAnimateLabelTransition(_UIAnimatingLabel *label, NSString 
 
     // 4. animate the live incoming visual (container when marquee was built, otherwise the label).
     UIView *incomingContainer = objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey);
-    UIView *targetView = incomingContainer ?: label;
-
-    UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState |
-                                     UIViewAnimationOptionAllowUserInteraction |
-                                     UIViewAnimationOptionCurveEaseInOut;
-
-    switch (gDateLyricsTransitionStyle) {
-        case DateLyricsTransitionStyleFade: {
-            targetView.alpha = 0.0;
-            if (incomingContainer) label.alpha = 0.0;
-            [UIView animateKeyframesWithDuration:duration delay:0.0 options:UIViewKeyframeAnimationOptionCalculationModeCubic animations:^{
-                [UIView addKeyframeWithRelativeStartTime:0.0 relativeDuration:0.45 animations:^{
-                    outgoingSnapshot.alpha = 0.0;
-                }];
-                [UIView addKeyframeWithRelativeStartTime:0.55 relativeDuration:0.45 animations:^{
-                    targetView.alpha = 1.0;
-                }];
-            } completion:nil];
-            break;
-        }
-        case DateLyricsTransitionStyleSlideUp:
-        case DateLyricsTransitionStyleSlideDown:
-        case DateLyricsTransitionStylePush: {
-            CGFloat dx = 0.0;
-            CGFloat dy = 0.0;
-            if (gDateLyricsTransitionStyle == DateLyricsTransitionStyleSlideUp) {
-                dy = reverseDirection ? -CGRectGetHeight(label.bounds) : CGRectGetHeight(label.bounds);
-            } else if (gDateLyricsTransitionStyle == DateLyricsTransitionStylePush) {
-                dx = reverseDirection ? -CGRectGetWidth(label.bounds) : CGRectGetWidth(label.bounds);
-            } else {
-                dy = reverseDirection ? CGRectGetHeight(label.bounds) : -CGRectGetHeight(label.bounds);
-            }
-            targetView.transform = CGAffineTransformMakeTranslation(dx, dy);
-            targetView.alpha = 0.0;
-            if (incomingContainer) label.alpha = 0.0;
-            [UIView animateWithDuration:duration delay:0.0 options:options animations:^{
-                targetView.transform = CGAffineTransformIdentity;
-                targetView.alpha = 1.0;
-                outgoingSnapshot.transform = CGAffineTransformMakeTranslation(-dx, -dy);
-                outgoingSnapshot.alpha = 0.0;
-            } completion:nil];
-            break;
-        }
-        case DateLyricsTransitionStylePop: {
-            CGFloat incomingScale = reverseDirection ? 1.1 : 0.9;
-            CGFloat outgoingScale = reverseDirection ? 0.9 : 1.1;
-            targetView.transform = CGAffineTransformMakeScale(incomingScale, incomingScale);
-            targetView.alpha = 0.0;
-            if (incomingContainer) label.alpha = 0.0;
-            [UIView animateKeyframesWithDuration:duration delay:0.0 options:UIViewKeyframeAnimationOptionCalculationModeCubic animations:^{
-                [UIView addKeyframeWithRelativeStartTime:0.0 relativeDuration:0.42 animations:^{
-                    outgoingSnapshot.transform = CGAffineTransformMakeScale(outgoingScale, outgoingScale);
-                    outgoingSnapshot.alpha = 0.0;
-                }];
-                [UIView addKeyframeWithRelativeStartTime:0.5 relativeDuration:0.5 animations:^{
-                    targetView.transform = CGAffineTransformIdentity;
-                    targetView.alpha = 1.0;
-                }];
-            } completion:nil];
-            break;
-        }
-        default: {
-            break;
-        }
-    }
-    DateLyricsFinishLabelTransitionAfterDelay(label, generation, duration);
+    if (incomingContainer) label.alpha = 0.0;
+    // the pause is only before the line itself, not between the parts of a long one.
+    NSString *part = [[marqueeLineId description] componentsSeparatedByString:@"#"].count > 1 ? [[marqueeLineId description] componentsSeparatedByString:@"#"].lastObject : @"0";
+    double gap = !leavingDate && !part.integerValue && [marqueePayload[@"lineBegin"] doubleValue] == gDateLyricsLineGapBegin ? gDateLyricsLineGap : 0.0;
+    // in quick songs the next line does not wait until this one has fully come to rest.
+    double room = DateLyricsRoomForLine(marqueePayload);
+    NSTimeInterval duration = DateLyricsRunLineChange(outgoingSnapshot, incomingContainer ?: label, label, gap, room, reverseDirection);
+    DateLyricsFinishLabelTransitionAfterDelay(label, generation, MIN(duration, MAX(0.2, room)));
 }
 
 static UIView *DateLyricsDetachMarquee(_UIAnimatingLabel *label) {
@@ -4259,7 +5079,6 @@ static UIView *DateLyricsDetachMarquee(_UIAnimatingLabel *label) {
         return nil;
     }
 
-    DateLyricsDebugMarqueeState(label, @"detach-before", nil);
     // the track's scroll animation is left running: the detached container is the outgoing line
     // for the length of the transition, so it keeps scrolling (and its fills keep sweeping)
     // while the new line comes in. the animation carries fillmode both and the model already
@@ -4271,7 +5090,7 @@ static UIView *DateLyricsDetachMarquee(_UIAnimatingLabel *label) {
     NSMutableArray<DateLyricsProgressOverlaySlot *> *pool = objc_getAssociatedObject(label, kDateLyricsProgressSlotPoolKey);
 
     // if the overlays live inside the detaching container, disown them from
-    // the label associations without removing them – the container keeps them
+    // the label associations without removing them. the container keeps them
     // alive until the whole outgoing snapshot is dismissed.
     BOOL overlaysInContainer = NO;
     for (DateLyricsProgressOverlaySlot *slot in pool) {
@@ -4280,7 +5099,7 @@ static UIView *DateLyricsDetachMarquee(_UIAnimatingLabel *label) {
             break;
         }
     }
-    if (overlaysInContainer) {
+    if (overlaysInContainer && !DateLyricsTakeSungLine(label, YES)) {
         objc_setAssociatedObject(label, kDateLyricsProgressSlotPoolKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
 
@@ -4313,7 +5132,7 @@ static const CGFloat        kDateLyricsMarqueeMaxSpeed  = 90.0;
 static const NSTimeInterval kDateLyricsMarqueeMinScroll = 0.60;
 
 static NSTimeInterval DateLyricsMarqueeHoldForLine(NSTimeInterval timelineDuration, CGFloat overflow) {
-    NSTimeInterval desired = MAX(0.0, gDateLyricsTransitionDuration) + kDateLyricsMarqueeHoldPad;
+    NSTimeInterval desired = kDateLyricsFadeLength + kDateLyricsMarqueeHoldPad;
     if (timelineDuration <= 0.0) return desired;
 
     NSTimeInterval needScroll = MAX(kDateLyricsMarqueeMinScroll,
@@ -4400,7 +5219,6 @@ static NSTimeInterval DateLyricsMarqueePhaseForX(CGFloat x, NSTimeInterval timel
 static void DateLyricsFreezeMarquee(_UIAnimatingLabel *label) {
     if (![label isKindOfClass:UILabel.class]) return;
 
-    DateLyricsDebugMarqueeState(label, @"freeze-before", nil);
 
     UIView *track = objc_getAssociatedObject(label, kDateLyricsMarqueeTrackKey);
     if (![track isKindOfClass:UIView.class]) track = objc_getAssociatedObject(label, kDateLyricsMarqueeContentLabelKey);
@@ -4445,14 +5263,10 @@ static void DateLyricsFreezeMarquee(_UIAnimatingLabel *label) {
         // store settled position for resume.
         objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-        objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenSettledXKey, @(xSettled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenSettledPhaseKey, @(settledPhase), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-        DateLyricsDebugLog(@"MARQUEE freeze label=%@ xNow=%.2f xSettled=%.2f settledPhase=%.3f",
-                           objc_getAssociatedObject(label, kDateLyricsMarqueeLineIdKey) ?: @"-", xNow, xSettled, settledPhase);
     }
 
-    DateLyricsDebugMarqueeState(label, @"freeze-after", nil);
 }
 
 static void DateLyricsFreezeAllMarquees(void) {
@@ -4469,7 +5283,6 @@ static void DateLyricsClearFrozenMarquee(_UIAnimatingLabel *label) {
 
     objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenKey, nil, OBJC_ASSOCIATION_ASSIGN);
 
-    objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenSettledXKey, nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenSettledPhaseKey, nil, OBJC_ASSOCIATION_ASSIGN);
 }
 
@@ -4489,6 +5302,9 @@ static void DateLyricsRefreshMarqueeContent(_UIAnimatingLabel *label) {
     UILabel *contentLabel = objc_getAssociatedObject(label, kDateLyricsMarqueeContentLabelKey);
     if (![contentLabel isKindOfClass:UILabel.class]) return;
 
+    // its letters are up in the moving line. a new colour or text brings them back first.
+    if (DateLyricsLettersAreHidden(contentLabel) && [contentLabel.font isEqual:label.font] &&
+        [DateLyricsLetters(contentLabel) isEqualToAttributedString:label.attributedText]) return;
     if (![contentLabel.font isEqual:label.font]) contentLabel.font = label.font;
     contentLabel.textColor = label.textColor;
     if (label.attributedText) {
@@ -4499,9 +5315,8 @@ static void DateLyricsRefreshMarqueeContent(_UIAnimatingLabel *label) {
     }
 }
 
-// a static viewport uses the same full-width geometry as the lock animation.
-// no core animation motion, active marquee count or ticking is started here.
-static BOOL DateLyricsHoldAODTail(_UIAnimatingLabel *label) {
+// a long line on always-on: the same track as while locking, standing still where that ended.
+static BOOL DateLyricsHoldAODLine(_UIAnimatingLabel *label) {
     CGFloat width = CGRectGetWidth(label.bounds);
     CGFloat textWidth = DateLyricsMeasuredLineWidth(label.attributedText.string ?: label.text, label.font);
     if (!label.superview || textWidth <= width + 0.5 || width <= 1.0) return NO;
@@ -4523,26 +5338,56 @@ static BOOL DateLyricsHoldAODTail(_UIAnimatingLabel *label) {
     track.bounds = CGRectMake(0, 0, textWidth, CGRectGetHeight(label.bounds));
     track.center = CGPointMake(textWidth * 0.5, CGRectGetHeight(label.bounds) * 0.5);
     content.frame = track.bounds;
-    track.layer.transform = CATransform3DMakeTranslation(-(textWidth - width), 0, 0);
+    content.adjustsFontSizeToFitWidth = NO;
+    NSString *line = label.attributedText.string ?: label.text;
+    DateLyricsLineLook look = DateLyricsLookForPiece(line, NSMakeRange(0, line.length), label.font, width, label.textAlignment);
+    track.layer.transform = DateLyricsLookTransform(look.x, look.scale);
     [CATransaction commit];
     DateLyricsDisplayMorph *handoff = objc_getAssociatedObject(label, kDateLyricsDisplayMorphKey);
-    // regular lyric ticks may refresh this parked tail during wake. keep it
-    // hidden until the moving handoff releases ownership of the glyphs.
+    // hidden until the moving copy is done.
     container.hidden = handoff != nil;
     DateLyricsRefreshMarqueeContent(label); DateLyricsSynchronizeOwnerVisibility(label);
     return YES;
+}
+
+// a long line stands where it would be at the dragged moment.
+static void DateLyricsScrubMarquee(_UIAnimatingLabel *label, UIView *track, CGFloat overflow) {
+    NSTimeInterval length = [objc_getAssociatedObject(label, kDateLyricsMarqueeDurationKey) doubleValue];
+    NSTimeInterval hold = [objc_getAssociatedObject(label, kDateLyricsMarqueeHoldKey) doubleValue];
+    NSTimeInterval phase = DateLyricsCurrentRenderElapsed() - [objc_getAssociatedObject(label, kDateLyricsMarqueeOriginKey) doubleValue];
+    phase = MIN(length, MAX(0.0, phase));
+    CGFloat x = DateLyricsMarqueeXForPhase(phase, length, hold, overflow);
+    // whatever was about to move this track is outdated now.
+    NSUInteger run = [objc_getAssociatedObject(label, kDateLyricsMarqueeRunGenerationKey) unsignedIntegerValue] + 1;
+    objc_setAssociatedObject(label, kDateLyricsMarqueeRunGenerationKey, @(run), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSNumber *shown = [track.layer.presentationLayer valueForKeyPath:@"transform.translation.x"];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [track.layer removeAnimationForKey:@"DateLyricsMarquee"];
+    [track.layer removeAnimationForKey:@"DateLyricsMarqueeSettle"];
+    track.layer.transform = CATransform3DMakeTranslation(x, 0.0, 0.0);
+    if (shown && fabs(shown.doubleValue - x) > 0.5) {
+        CABasicAnimation *glide = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+        glide.fromValue = shown;
+        glide.toValue = @(x);
+        glide.duration = kDateLyricsScrubGlide;
+        glide.beginTime = [track.layer convertTime:CACurrentMediaTime() fromLayer:nil];
+        glide.timingFunction = DateLyricsQuadEaseOut();
+        [track.layer addAnimation:glide forKey:@"DateLyricsMarqueeSettle"];
+    }
+    [CATransaction commit];
+    objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenSettledPhaseKey, @(phase), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 // render the full line in an isolated clipped overlay. the stock label remains
 // available for vertical/scale transitions, so marquee and line animations never
 // compete for the same transform.
 
-static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, NSDictionary *payload, BOOL *didRebuild) {
-    if (didRebuild) *didRebuild = NO;
+static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, NSDictionary *payload) {
     if (![label isKindOfClass:UILabel.class] || !label.superview) return NO;
     if (overflow <= 0.5) return NO;
 
-    DateLyricsDebugMarqueeState(label, @"start-enter", payload);
 
     BOOL wasFrozen = [objc_getAssociatedObject(label, kDateLyricsMarqueeFrozenKey) boolValue];
     UIView *existingTrack = objc_getAssociatedObject(label, kDateLyricsMarqueeTrackKey);
@@ -4563,35 +5408,30 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
                           fabs(existingViewportWidth - CGRectGetWidth(label.bounds)) < 0.5 &&
                           fabs(existingOverflow - overflow) < 0.5;
         if (!identityOK) {
-            DateLyricsDebugMarqueeState(label, @"identity-failed", payload);
             DateLyricsStopMarquee(label);
             // fall through to rebuild below.
+        } else if (gDateLyricsScrubbing) {
+            DateLyricsScrubMarquee(label, existingTrack, existingOverflow);
+            return YES;
         } else if (!wasFrozen) {
-            DateLyricsDebugMarqueeState(label, @"reuse-existing", payload);
             return YES;
         } else {
             double rate = MAX(0.0, [gDateLyricsLocalAnchor[@"rate"] doubleValue]);
             if (rate <= 0.0) {
-                DateLyricsDebugMarqueeState(label, @"paused-hold", payload);
                 return YES;
             }
-            DateLyricsDebugMarqueeState(label, @"resume-before", payload);
 
             NSTimeInterval elapsed = DateLyricsCurrentRenderElapsed();
             NSTimeInterval marqueeOrigin = [objc_getAssociatedObject(label, kDateLyricsMarqueeOriginKey) doubleValue];
             NSTimeInterval timelineDuration = [objc_getAssociatedObject(label, kDateLyricsMarqueeDurationKey) doubleValue];
             NSTimeInterval holdDuration = [objc_getAssociatedObject(label, kDateLyricsMarqueeHoldKey) doubleValue];
 
-            CGFloat settledX = [objc_getAssociatedObject(label, kDateLyricsMarqueeFrozenSettledXKey) doubleValue];
             CGFloat resumeOverflow = CGRectGetWidth(existingTrack.bounds) - CGRectGetWidth(existingContainer.bounds);
 
             NSNumber *storedPhase = objc_getAssociatedObject(label, kDateLyricsMarqueeFrozenSettledPhaseKey);
             NSTimeInterval settledPhase = storedPhase
                 ? storedPhase.doubleValue
                 : MIN(timelineDuration, MAX(0.0, elapsed - marqueeOrigin));
-
-            NSTimeInterval mediaPhase = MAX(0.0, elapsed - marqueeOrigin);
-            NSTimeInterval wallRemaining = MAX(0.0, (timelineDuration - mediaPhase) / rate);
 
             NSUInteger gen = [objc_getAssociatedObject(label, kDateLyricsMarqueeRunGenerationKey) unsignedIntegerValue] + 1;
             objc_setAssociatedObject(label, kDateLyricsMarqueeRunGenerationKey, @(gen), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -4611,7 +5451,8 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
                 UIView *strongTrack = weakTrack;
                 if (!strongLabel || !strongTrack) return;
                 if ([objc_getAssociatedObject(strongLabel, kDateLyricsMarqueeRunGenerationKey) unsignedIntegerValue] != gen) return;
-                NSTimeInterval launchPhase = MAX(0.0, DateLyricsCurrentRenderElapsed() - marqueeOrigin);
+                // below zero the line is in but has not begun.
+                NSTimeInterval launchPhase = MAX(-1.25, DateLyricsCurrentRenderElapsed() - marqueeOrigin);
                 NSTimeInterval remaining = MAX(0.0, (timelineDuration - launchPhase) / rate);
                 [strongTrack.layer removeAnimationForKey:@"DateLyricsMarqueeSettle"];
                 [CATransaction begin]; [CATransaction setDisableActions:YES];
@@ -4625,7 +5466,7 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
                     // lands on the line's end.  mirrors the decelerating glide on pause.
                     // the pause glide parked the track slightly ahead of the line's clock.  hold
                     // still until the clock reaches it, then accelerate from rest.
-                    NSTimeInterval holdTime = MIN(MIN(MAX(0.0, (settledPhase - launchPhase) / rate), 0.30),
+                    NSTimeInterval holdTime = MIN(MIN(MAX(0.0, (settledPhase - launchPhase) / rate), launchPhase < 0.0 ? 1.25 : 0.30),
                                                   remaining * 0.5);
                     NSTimeInterval activeTime = remaining - holdTime;
                     double rampFraction = activeTime > 0.15
@@ -4644,8 +5485,8 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
                     go.beginTime = [strongTrack.layer convertTime:CACurrentMediaTime() fromLayer:nil];
                     go.removedOnCompletion = NO;
                     go.fillMode = kCAFillModeBoth;
+                    DateLyricsLimitFrameRate(go, resumeOverflow / remaining);
                     [strongTrack.layer addAnimation:go forKey:@"DateLyricsMarquee"];
-                    DateLyricsScheduleMarqueeProbe(strongLabel, strongTrack, payload, remaining + 0.05, @"resume-end+50ms", gen);
                 }
             };
 
@@ -4657,8 +5498,6 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
                 launch();
             }
 
-            DateLyricsDebugLog(@"MARQUEE resume settledX=%.1f settledPhase=%.3f settleWait=%.3f wallRemaining=%.3f", settledX, settledPhase, settleRemaining, wallRemaining);
-            DateLyricsDebugMarqueeState(label, @"resume-started", payload);
             return YES;
         }
     }
@@ -4677,27 +5516,19 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
     // join the current phase instead of racing from the beginning.
     BOOL lineWindowUsable = payload[@"lineBegin"] != nil && lineEnd > lineBegin;
     NSTimeInterval marqueeOrigin = lineWindowUsable ? lineBegin : nowElapsed;
-    NSTimeInterval timelineDuration = MAX(0.0, lineEnd - marqueeOrigin);
-    // the ticker fires ~50 ms ahead of a line's timestamp so the transition can
-    // settle.  let the entry phase go slightly negative for that window: the
-    // extra time simply lengthens the initial hold, and the scroll still lands
-    // exactly on the line's end instead of finishing 50 ms late.
-    NSTimeInterval entryPhase = MIN(timelineDuration, MAX(-0.15, nowElapsed - marqueeOrigin));
+    NSTimeInterval timelineDuration = lineWindowUsable ? DateLyricsScrollDuration(payload) : MAX(0.0, lineEnd - marqueeOrigin);
+    // a line comes in before its time. that only makes it wait longer before it scrolls, and it
+    // still arrives with the line's end.
+    NSTimeInterval entryPhase = MIN(timelineDuration, MAX(-1.25, nowElapsed - marqueeOrigin));
 
     static const NSTimeInterval kDateLyricsMinMarqueeWindow = 0.30;
     if (timelineDuration < kDateLyricsMinMarqueeWindow) {
-        DateLyricsDebugLog(@"[ANIM:M] skip-late line=%@ timelineDuration=%.3f overflow=%.1f",
-                           payload[@"lineId"] ?: @"-", timelineDuration, overflow);
         objc_setAssociatedObject(label, kDateLyricsMarqueeSkippedLineIdKey,
                                  payload[@"lineId"], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, kDateLyricsMarqueeActiveKey, nil, OBJC_ASSOCIATION_ASSIGN);
         return YES;
     }
 
-    if (didRebuild) *didRebuild = YES;
-
-    DateLyricsDebugLog(@"[ANIM:M] origin-lineBegin=%.3f timelineDuration=%.3f entryPhase=%.3f lineDur=%.3f transition=%.3f",
-                       marqueeOrigin - lineBegin, timelineDuration, entryPhase, lineEnd - lineBegin, gDateLyricsTransitionDuration);
 
     UIView *container = [[UIView alloc] initWithFrame:viewportFrame];
     container.userInteractionEnabled = NO;
@@ -4717,10 +5548,16 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
     contentLabel.font = label.font;
     contentLabel.textColor = label.textColor;
     contentLabel.backgroundColor = UIColor.clearColor;
-    contentLabel.attributedText = label.attributedText;
+    contentLabel.attributedText = DateLyricsLetters(label);
     if (!contentLabel.attributedText) contentLabel.text = label.text;
     [track addSubview:contentLabel];
     [container addSubview:track];
+    if (DateLyricsTextIsRightToLeft(contentLabel.text)) {
+        // the sentence starts at the right end. mirror the whole scroll, and the text once more
+        // so it stays readable; every position below can then stay as it is.
+        container.layer.sublayerTransform = CATransform3DMakeScale(-1.0, 1.0, 1.0);
+        contentLabel.transform = CGAffineTransformMakeScale(-1.0, 1.0);
+    }
 
     [label.superview insertSubview:container aboveSubview:label];
 
@@ -4735,10 +5572,6 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
     objc_setAssociatedObject(label, kDateLyricsMarqueeHoldKey, @(holdDuration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     double rate = MAX(0.0, [gDateLyricsLocalAnchor[@"rate"] doubleValue]);
-    DateLyricsDebugLog(@"MARQUEE sync line=%@ duration=%.3f overflow=%.1f rate=%.2f paused=%d anchorGeneration=%lu seek=%d",
-                       payload[@"lineId"] ?: @"-", timelineDuration, overflow,
-                       rate, rate <= 0.0, (unsigned long)gDateLyricsAnchorGeneration,
-                       [gDateLyricsLocalAnchor[@"seek"] boolValue]);
 
     // the model stays parked at the end of the scroll (set above to -overflow,
     // which is xforphase(timelineduration)). the keyframe animation below carries
@@ -4764,7 +5597,6 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
             : DateLyricsMarqueeXForPhase(p, timelineDuration, holdDuration, overflow);
         [vals addObject:@(x)];
     }
-    if (rejoinAfterWake) DateLyricsDebugLog(@"[DISPLAY:MARQUEE] wake-rejoin line=%@ phase=%.3f", payload[@"lineId"], entryPhase);
     CAKeyframeAnimation *scroll = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
     scroll.values = vals;
     scroll.calculationMode = kCAAnimationLinear;
@@ -4778,6 +5610,7 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
         return YES;
     }
     scroll.duration = rate > 0.0 ? remainingPhase / rate : remainingPhase;
+    DateLyricsLimitFrameRate(scroll, overflow / scroll.duration);
     scroll.removedOnCompletion = NO;
     scroll.fillMode = kCAFillModeBoth;
     // use begintime offset instead of timeoffset to avoid local-time modulo wrap-to-zero.
@@ -4796,7 +5629,6 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
         track.layer.transform = CATransform3DMakeTranslation(parkedX, 0.0, 0.0);
         [CATransaction commit];
         objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenSettledXKey, @(parkedX), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, kDateLyricsMarqueeFrozenSettledPhaseKey, @(MAX(0.0, entryPhase)), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
@@ -4804,7 +5636,6 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
         NSUInteger gen = [objc_getAssociatedObject(label, kDateLyricsMarqueeRunGenerationKey) unsignedIntegerValue] + 1;
         objc_setAssociatedObject(label, kDateLyricsMarqueeRunGenerationKey, @(gen), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-        DateLyricsScheduleMarqueeProbe(label, track, payload, scroll.duration + 0.05, @"normal-end+50ms", gen);
     }
 
     objc_setAssociatedObject(label, kDateLyricsMarqueeContainerKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -4814,7 +5645,6 @@ static BOOL DateLyricsStartMarquee(_UIAnimatingLabel *label, CGFloat overflow, N
     gDateLyricsActiveMarqueeCount++;
     DateLyricsSynchronizeOwnerVisibility(label);
 
-    DateLyricsDebugMarqueeState(label, @"new-started", payload);
     return YES;
 }
 
@@ -5026,7 +5856,7 @@ static void DateLyricsPruneDiskCacheAtPath(NSString *rootPath) {
         [cacheFiles sortUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
             return [left[@"date"] compare:right[@"date"]];
         }];
-        while (cacheFiles.count > kDateLyricsMaxDiskCacheEntries) {
+        while (cacheFiles.count > (cacheFiles == files ? kDateLyricsMaxAppleFiles : kDateLyricsMaxScoreFiles)) {
             NSDictionary *oldest = cacheFiles.firstObject;
             [[NSFileManager defaultManager] removeItemAtPath:oldest[@"path"] error:nil];
             [cacheFiles removeObjectAtIndex:0];
@@ -5075,15 +5905,24 @@ static BOOL DateLyricsAtomicReplaceFile(NSString *temporaryPath, NSString *desti
     return rename(temporaryPath.fileSystemRepresentation, destinationPath.fileSystemRepresentation) == 0;
 }
 
+// a song that is played again saves the same bytes. mark the file as recently used instead of
+// writing it and waking everybody who watches it.
+static BOOL DateLyricsFileAlreadyHolds(NSString *path, NSData *data) {
+    if (!data.length || ![DateLyricsStorageReadData(path) isEqualToData:data]) return NO;
+    utimes(path.fileSystemRepresentation, NULL);
+    return YES;
+}
+
 static BOOL DateLyricsPublishBestScore(NSInteger storeID) {
     if (storeID <= 0) return NO;
     DateLyricsScore *apple = DateLyricsScoreAtPath(DateLyricsAppleScorePath(storeID));
-    DateLyricsScore *musixmatch = DateLyricsMusixmatchAllowedForTrack(storeID)
+    DateLyricsScore *musixmatch = gDateLyricsMusixmatchEnabled
         ? DateLyricsScoreAtPath(DateLyricsMusixmatchScorePath(storeID)) : nil;
     if (!DateLyricsSourceAllowedForMatchMode(musixmatch.source, gDateLyricsRelaxedMatching)) musixmatch = nil;
     DateLyricsScore *best = nil;
     if (apple.hasWordTiming) best = apple;
-    else if (musixmatch.hasWordTiming) best = musixmatch;
+    // words from a copy of another length only stay while apple has no lines.
+    else if (musixmatch.hasWordTiming && !(apple.lines.count && [musixmatch.source isEqualToString:@"musixmatch-length"])) best = musixmatch;
     else if (apple.lines.count > 0) best = apple;
     else if (musixmatch.lines.count > 0) best = musixmatch;
 
@@ -5099,6 +5938,7 @@ static BOOL DateLyricsPublishBestScore(NSInteger storeID) {
         NSString *sourcePath = [best.source hasPrefix:@"musixmatch"]
             ? DateLyricsMusixmatchScorePath(storeID) : DateLyricsAppleScorePath(storeID);
         data = DateLyricsStorageReadData(sourcePath);
+        if (DateLyricsFileAlreadyHolds(activePath, data)) return YES;
         NSString *tmp = [NSString stringWithFormat:@"%@.%@.tmp", activePath, [NSUUID UUID].UUIDString];
         if (data && [data writeToFile:tmp atomically:YES]) {
             published = DateLyricsAtomicReplaceFile(tmp, activePath);
@@ -5112,14 +5952,14 @@ static BOOL DateLyricsPublishBestScore(NSInteger storeID) {
     return published;
 }
 
-static BOOL DateLyricsWriteScoreJSON(NSInteger storeID, NSArray<NSDictionary *> *linesArray, BOOL hasWordTiming, NSString *source) {
+static BOOL DateLyricsWriteScoreJSON(NSInteger storeID, NSArray<NSDictionary *> *linesArray, BOOL hasWordTiming, NSString *source, NSTimeInterval duration) {
     if (storeID <= 0 || linesArray.count == 0) return NO;
 
     NSMutableDictionary *score = [NSMutableDictionary dictionary];
     score[@"protocol"] = @3;
     score[@"kind"] = @"score";
     score[@"trackId"] = @(storeID);
-    score[@"generatedAt"] = @([NSDate timeIntervalSinceReferenceDate]);
+    if (isfinite(duration) && duration > 0) score[@"duration"] = @(duration);
     NSData *linesData = [NSJSONSerialization dataWithJSONObject:linesArray options:0 error:nil];
     score[@"revision"] = linesData ? [NSString stringWithFormat:@"%lu", (unsigned long)[linesData hash]] : [[NSUUID UUID] UUIDString];
     score[@"hasWordTiming"] = @(hasWordTiming);
@@ -5127,13 +5967,14 @@ static BOOL DateLyricsWriteScoreJSON(NSInteger storeID, NSArray<NSDictionary *> 
     if (source.length > 0) score[@"source"] = source;
     score[@"lines"] = linesArray;
 
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:score options:0 error:nil];
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:score options:NSJSONWritingSortedKeys error:nil];
     if (!jsonData) return NO;
 
     BOOL isLoading = [source isEqualToString:@"musixmatch-loading"];
     NSString *path = isLoading ? DateLyricsActiveScorePath(storeID)
         : ([source hasPrefix:@"musixmatch"] ? DateLyricsMusixmatchScorePath(storeID) : DateLyricsAppleScorePath(storeID));
     if (!path.length) return NO;
+    if (!isLoading && DateLyricsFileAlreadyHolds(path, jsonData)) return DateLyricsPublishBestScore(storeID);
     NSString *tempPath = [NSString stringWithFormat:@"%@.%@.tmp", path, [NSUUID UUID].UUIDString];
     if (![jsonData writeToFile:tempPath atomically:YES]) return NO;
     BOOL moved = DateLyricsAtomicReplaceFile(tempPath, path);
@@ -5141,8 +5982,6 @@ static BOOL DateLyricsWriteScoreJSON(NSInteger storeID, NSArray<NSDictionary *> 
     if (!moved) return NO;
 
     DateLyricsPruneDiskCache();
-    DateLyricsDebugLog(@"[Score] wrote storeID=%ld lines=%lu wordTiming=%d source=%@",
-                       (long)storeID, (unsigned long)linesArray.count, hasWordTiming, source ?: @"apple");
 
     if (!isLoading) return DateLyricsPublishBestScore(storeID);
     else CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -5193,10 +6032,10 @@ static void DateLyricsSerializeScore(NSInteger storeID, NSArray<DateLyricsTimedL
         }
     }
 
-    DateLyricsWriteScoreJSON(storeID, linesArray, wordLines.count > 0, @"apple");
+    DateLyricsWriteScoreJSON(storeID, linesArray, wordLines.count > 0, @"apple", 0);
 }
 
-#include "CoreLyrics/DateLyricsAdapter.inc"
+#include "SDK/CoreLyrics/DateLyricsAdapter.inc"
 
 static NSString *DateLyricsMetadataString(id metadata, NSArray<NSString *> *keys) {
     for (NSString *key in keys) {
@@ -5228,30 +6067,31 @@ static NSTimeInterval DateLyricsMetadataDuration(id metadata) {
 
 static void DateLyricsStartMusixmatchFallback(NSInteger storeID, NSString *title, NSString *artist,
                                               NSString *album, NSTimeInterval duration, DateLyricsSyncTier appleTier) {
-    if (storeID <= 0 || !DateLyricsMusixmatchAllowedForTrack(storeID)) return;
+    if (storeID <= 0 || !gDateLyricsMusixmatchEnabled) return;
     if (!DateLyricsIsExternalTrack(storeID) && !DateLyricsShouldFetchMusixmatch(appleTier)) return;
     if (title.length == 0 || artist.length == 0) {
-        DateLyricsDebugLog(@"[Musixmatch] storeID=%ld skipped: title or artist missing", (long)storeID);
         return;
     }
-    DateLyricsDebugLog(@"[Musixmatch] fallback start storeID=%ld title=%@ artist=%@ album=%@ duration=%.0f appleTier=%ld",
-                       (long)storeID, title, artist, album ?: @"", duration, (long)appleTier);
     if (gMusixmatchPendingTaskIDs[@(storeID)] != nil) return;
     NSTimeInterval retryAfter = [gMusixmatchFailureRetryAfter[@(storeID)] doubleValue];
     if (retryAfter > [[NSDate date] timeIntervalSince1970]) {
-        DateLyricsDebugLog(@"[Musixmatch] storeID=%ld skipped during failure cooldown", (long)storeID);
         return;
     }
 
     // a provider cache hit avoids repeating the network lookup offline.
     DateLyricsScore *cachedMusixmatch = DateLyricsScoreAtPath(DateLyricsMusixmatchScorePath(storeID));
     if (!DateLyricsSourceAllowedForMatchMode(cachedMusixmatch.source, gDateLyricsRelaxedMatching)) cachedMusixmatch = nil;
-    if (DateLyricsMusixmatchScoreWins(cachedMusixmatch, appleTier)) {
-        DateLyricsDebugLog(@"[Musixmatch] using cached score storeID=%ld source=%@ lines=%lu",
-                           (long)storeID, cachedMusixmatch.source, (unsigned long)cachedMusixmatch.lines.count);
+    // other apps have no song ids, so two versions with the same name share one file. the length tells them apart.
+    if (cachedMusixmatch.duration > 0 && duration > 0 && fabs(cachedMusixmatch.duration - duration) > 3.0) {
+        [NSFileManager.defaultManager removeItemAtPath:DateLyricsMusixmatchScorePath(storeID) error:nil];
         DateLyricsPublishBestScore(storeID);
-        DateLyricsShareCachedScore(storeID, title, artist, album, duration);
-        if (cachedMusixmatch.hasWordTiming || !gDateLyricsWordHighlighting) return;
+        cachedMusixmatch = nil;
+    }
+    if (DateLyricsMusixmatchScoreWins(cachedMusixmatch, appleTier)) {
+        DateLyricsPublishBestScore(storeID);
+        if (cachedMusixmatch.duration > 0 || !DateLyricsIsExternalTrack(storeID))
+            DateLyricsShareCachedScore(storeID, title, artist, album, duration);
+        if (cachedMusixmatch.hasWordTiming) return;
     }
 
     DateLyricsMusixmatchTask *task = [DateLyricsMusixmatchTask new];
@@ -5284,26 +6124,45 @@ static void DateLyricsRefreshSharedLyrics(CFNotificationCenterRef center, void *
     dispatch_async(gLyricsQueue, ^{
         NSInteger selectedID = gDateLyricsSelectedExternalTrack;
         NSDictionary *info = gDateLyricsSelectedExternalInfo;
-        if (!selectedID || !info || !gDateLyricsEnabled || !gDateLyricsExternalAppsEnabled) return;
+        if (!selectedID || !info || !gDateLyricsEnabled) return;
         DLLyricsTrack *track = [DLLyricsTrack trackWithTitle:info[@"kMRMediaRemoteNowPlayingInfoTitle"] artist:info[@"kMRMediaRemoteNowPlayingInfoArtist"] duration:[DateLyricsJSONNumber(info[@"kMRMediaRemoteNowPlayingInfoDuration"]) doubleValue]];
         NSUInteger generation = gDateLyricsCacheGeneration, selectionGeneration = gDateLyricsExternalSelectionGeneration;
         [DLLyricsEngine.sharedEngine cachedTrack:track completion:^(DLLyricsResult *result) {
             dispatch_async(gLyricsQueue, ^{
-                if (!gDateLyricsEnabled || !gDateLyricsExternalAppsEnabled || selectedID != gDateLyricsSelectedExternalTrack ||
+                if (!gDateLyricsEnabled || selectedID != gDateLyricsSelectedExternalTrack ||
                     generation != gDateLyricsCacheGeneration || selectionGeneration != gDateLyricsExternalSelectionGeneration ||
                     !result.lines.count || (result.relaxedMatch && !gDateLyricsRelaxedMatching)) return;
                 DateLyricsScore *existing = DateLyricsScoreAtPath(DateLyricsMusixmatchScorePath(selectedID));
                 if (!DateLyricsSourceAllowedForMatchMode(existing.source, gDateLyricsRelaxedMatching)) existing = nil;
                 if (existing.hasWordTiming || (existing.lines.count && !result.hasWordTiming)) return;
-                DateLyricsDebugLog(@"[CoreLyrics] adopted shared cache lines=%lu words=%d", (unsigned long)result.lines.count, result.hasWordTiming);
-                DateLyricsWriteScoreJSON(selectedID, result.lines, result.hasWordTiming, result.relaxedMatch ? @"musixmatch-relaxed" : @"musixmatch");
+                DateLyricsWriteScoreJSON(selectedID, result.lines, result.hasWordTiming, result.relaxedMatch ? @"musixmatch-relaxed" : @"musixmatch", track.duration);
             });
         }];
     });
 }
+// podcasts, audiobooks and hour-long recordings have no lyrics to find.
+static BOOL DateLyricsIsSong(NSDictionary *info, double duration) {
+    NSString *type = DateLyricsJSONString(info[@"kMRMediaRemoteNowPlayingInfoMediaType"]);
+    for (NSString *spoken in @[@"podcast", @"audiobook"])
+        if (type && [type rangeOfString:spoken options:NSCaseInsensitiveSearch].location != NSNotFound) return NO;
+    return duration <= 20 * 60;
+}
 static void DateLyricsSelectExternalTrack(NSInteger trackID, NSDictionary *info) {
+    // the system's dictionary can hold a large cover. keep only what a search needs.
+    NSMutableDictionary *kept = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"kMRMediaRemoteNowPlayingInfoTitle", @"kMRMediaRemoteNowPlayingInfoArtist", @"kMRMediaRemoteNowPlayingInfoAlbum",
+                            @"kMRMediaRemoteNowPlayingInfoDuration", @"kMRMediaRemoteNowPlayingInfoMediaType"]) kept[key] = info[key];
+    // a live stream, or not loaded yet. counts as no length, so a real one that follows is still used.
+    if (!isfinite([DateLyricsJSONNumber(kept[@"kMRMediaRemoteNowPlayingInfoDuration"]) doubleValue])) kept[@"kMRMediaRemoteNowPlayingInfoDuration"] = nil;
+    NSArray<NSString *> *song = trackID ? DateLyricsExternalSongInInfo(info) : nil;
+    if (song) {
+        kept[@"kMRMediaRemoteNowPlayingInfoTitle"] = song[0];
+        kept[@"kMRMediaRemoteNowPlayingInfoArtist"] = song[1];
+    }
+    info = kept;
     dispatch_async(gLyricsQueue, ^{
-        NSInteger selectedID = gDateLyricsEnabled && gDateLyricsExternalAppsEnabled ? trackID : 0;
+        double length = [DateLyricsJSONNumber(info[@"kMRMediaRemoteNowPlayingInfoDuration"]) doubleValue];
+        NSInteger selectedID = gDateLyricsEnabled && DateLyricsIsSong(info, length) ? trackID : 0;
         BOOL sameTrack = selectedID == gDateLyricsSelectedExternalTrack;
         double oldDuration = [DateLyricsJSONNumber(gDateLyricsSelectedExternalInfo[@"kMRMediaRemoteNowPlayingInfoDuration"]) doubleValue];
         gDateLyricsSelectedExternalInfo = selectedID ? [info copy] : nil;
@@ -5311,16 +6170,26 @@ static void DateLyricsSelectExternalTrack(NSInteger trackID, NSDictionary *info)
         if (!isfinite(duration) || duration < 0) duration = 0;
         if (sameTrack && !(oldDuration <= 0 && duration > 0)) return;
         ++gDateLyricsExternalSelectionGeneration;
+        [gMusixmatchFailureRetryAfter removeAllObjects]; // leaving a failed track re-arms it
         NSInteger previous = gDateLyricsSelectedExternalTrack;
         gDateLyricsSelectedExternalTrack = selectedID;
         DateLyricsCancelProviderLookup(previous);
         if (!selectedID) return;
         if (sameTrack) [gMusixmatchFailureRetryAfter removeObjectForKey:@(selectedID)];
         id album = info[@"kMRMediaRemoteNowPlayingInfoAlbum"];
-        DateLyricsStartMusixmatchFallback(selectedID, info[@"kMRMediaRemoteNowPlayingInfoTitle"],
-            info[@"kMRMediaRemoteNowPlayingInfoArtist"], [album isKindOfClass:NSString.class] ? album : nil,
-            duration, DateLyricsSyncTierNone);
-        DateLyricsRefreshSharedLyrics(NULL, NULL, NULL, NULL, NULL);
+        dispatch_block_t search = ^{
+            DateLyricsStartMusixmatchFallback(selectedID, info[@"kMRMediaRemoteNowPlayingInfoTitle"],
+                info[@"kMRMediaRemoteNowPlayingInfoArtist"], [album isKindOfClass:NSString.class] ? album : nil,
+                duration, DateLyricsSyncTierNone);
+            DateLyricsRefreshSharedLyrics(NULL, NULL, NULL, NULL, NULL);
+        };
+        if (duration > 0) { search(); return; }
+        // some apps send the length a moment later. without it any version of the song would be
+        // accepted, and the search would have to start over.
+        NSUInteger generation = gDateLyricsExternalSelectionGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), gLyricsQueue, ^{
+            if (generation == gDateLyricsExternalSelectionGeneration && gDateLyricsSelectedExternalTrack == selectedID) search();
+        });
     });
 }
 
@@ -5358,9 +6227,6 @@ typedef NS_ENUM(NSInteger, DateLyricsParseResult) {
     DateLyricsParseResultMalformed,
     DateLyricsParseResultUnsupported
 };
-
-
-
 
 
 // attach custom/word spans onto apple's private line timeline. each word line
@@ -5430,8 +6296,6 @@ static NSArray<DateLyricsTimedLine *> *DateLyricsMergeWordTiming(NSArray<DateLyr
             // reject large unmatched internal gaps between successive matches.
             if (lastMatchedWordIndex >= 0 &&
                 bestIndex > (NSUInteger)lastMatchedWordIndex + 1 + kMaxInternalSkip) {
-                DateLyricsDebugLog(@"[Parser] Rejecting word merge: internal gap %lu unused word lines",
-                                   (unsigned long)(bestIndex - (NSUInteger)lastMatchedWordIndex - 1));
                 return nil;
             }
 
@@ -5454,7 +6318,6 @@ static NSArray<DateLyricsTimedLine *> *DateLyricsMergeWordTiming(NSArray<DateLyr
     // first and last meaningful karaoke regions must be represented.
     if (firstMatchedWordIndex != firstMeaningfulWordIndex ||
         lastMatchedWordIndex != lastMeaningfulWordIndex) {
-        DateLyricsDebugLog(@"[Parser] Rejecting word merge: first/last word regions unmatched");
         return nil;
     }
 
@@ -5495,7 +6358,7 @@ static DateLyricsParseResult ParseLyricsData(NSData *data, NSInteger iTunesStore
 
         if (cacheHit) {
             if (wordTimingOut) *wordTimingOut = cachedWordTiming;
-            // serialize outside the mutex — score writes are disk i/o.
+            // serialize outside the mutex, as score writes are disk i/o.
             DateLyricsSerializeScore(iTunesStoreID, cachedWordLines, cachedLineItems);
             return DateLyricsParseResultSuccess;
         }
@@ -5503,7 +6366,6 @@ static DateLyricsParseResult ParseLyricsData(NSData *data, NSInteger iTunesStore
 
     if (DateLyricsXMLDeclaresNoTiming(data)) {
         DateLyricsInvalidateAppleScore(iTunesStoreID);
-        DateLyricsDebugLog(@"[Parser] Ignoring TTML transcript marked itunes:timing=None for storeID=%ld", (long)iTunesStoreID);
         return DateLyricsParseResultNoTiming;
     }
 
@@ -5546,7 +6408,6 @@ static DateLyricsParseResult ParseLyricsData(NSData *data, NSInteger iTunesStore
 
     if (lyricLines.count == 0 && wordLines.count == 0) {
                 DateLyricsInvalidateAppleScore(iTunesStoreID);
-        DateLyricsDebugLog(@"[Parser] Ignoring unsupported lyrics format for storeID=%ld", (long)iTunesStoreID);
         return DateLyricsParseResultUnsupported;
     }
 
@@ -5578,16 +6439,16 @@ static BOOL DateLyricsAppleTaskIsCurrent(LyricsTask *task) {
 
 static void DateLyricsSelectAppleTrack(NSInteger storeID, NSInteger adamID) {
     if (storeID == gDateLyricsSelectedStoreID && adamID == gDateLyricsSelectedAdamID) return;
+    if (storeID != gDateLyricsSelectedStoreID) [gMusixmatchFailureRetryAfter removeAllObjects]; // leaving a failed track re-arms it
+    // requests of skipped songs would hold both places until they time out.
+    for (LyricsTask *task in gActiveLyricsTasks)
+        if (task.request && [task.session respondsToSelector:@selector(cancelRequest:)]) [task.session cancelRequest:task.request];
     gDateLyricsSelectedStoreID = storeID; gDateLyricsSelectedAdamID = adamID;
     ++gDateLyricsSelectionGeneration;
-    NSUInteger dropped = gLyricsTaskQueue.count;
     [gLyricsTaskQueue removeAllObjects];
     // ids belong to the current selection; obsolete callbacks never remove
     // reservations made by a later visit to the same song.
     [gPendingLyricsIDs removeAllObjects];
-    DateLyricsDebugLog(@"[Apple] selected storeID=%ld adamID=%ld generation=%lu dropped=%lu active=%lu",
-        (long)storeID, (long)adamID, (unsigned long)gDateLyricsSelectionGeneration,
-        (unsigned long)dropped, (unsigned long)gActiveLyricsTasks.count);
 }
 
 static void DateLyricsFetchAppleTask(LyricsTask *task);
@@ -5598,30 +6459,38 @@ static void ProcessNextTask(void) {
         [gLyricsTaskQueue removeObjectAtIndex:0];
         if (!DateLyricsAppleTaskIsCurrent(task)) continue;
         [gActiveLyricsTasks addObject:task];
-        task.startedAt = CACurrentMediaTime();
-        DateLyricsDebugLog(@"[Apple] request-start storeID=%ld adamID=%ld active=%lu",
-            (long)task.iTunesStoreID, (long)task.lyricsAdamID, (unsigned long)gActiveLyricsTasks.count);
         DateLyricsFetchAppleTask(task);
     }
 }
 
+static void DateLyricsStartBackupForAppleTask(LyricsTask *task, DateLyricsSyncTier tier) {
+    DateLyricsStartMusixmatchFallback(task.iTunesStoreID, task.fallbackTitle,
+        task.fallbackArtist, task.fallbackAlbum, task.fallbackDuration, tier);
+}
+
 static void DateLyricsFetchAppleTask(LyricsTask *task) {
     ICMusicKitURLRequest *request = [[%c(ICMusicKitURLRequest) alloc] initWithURL:task.lyricURL requestContext:gRequestContext];
+    task.request = request; task.session = gSession;
     [gSession enqueueDataRequest:request withCompletionHandler:^(ICURLResponse *response, NSError *error) {
         dispatch_async(gLyricsQueue, ^{
             [gActiveLyricsTasks removeObject:task];
-            DateLyricsDebugLog(@"[Apple] request-complete storeID=%ld seconds=%.3f current=%d error=%@",
-                (long)task.iTunesStoreID, CACurrentMediaTime() - task.startedAt,
-                DateLyricsAppleTaskIsCurrent(task), error ? @"yes" : @"no");
+            task.request = nil; task.session = nil;
             if (!DateLyricsAppleTaskIsCurrent(task)) {
                 ProcessNextTask();
                 return;
             }
 
-            BOOL taskFailed = NO;
+            // an answer that says no, or that cannot be used, will not change by asking again.
+            BOOL taskFailed = NO, retry = NO;
 
             if (error) {
                 taskFailed = YES;
+                NSHTTPURLResponse *answer = [response respondsToSelector:@selector(urlResponse)] ? response.urlResponse : nil;
+                NSInteger status = [answer isKindOfClass:NSHTTPURLResponse.class] ? answer.statusCode : 0;
+                BOOL signIn = status == 401 || status == 403;
+                BOOL refused = status >= 400 && status < 500 && !signIn && status != 408 && status != 429;
+                retry = !refused && !(signIn && task.retryCount > 0);
+                if (refused) DateLyricsSetUnsynchronizedLyricsID(task.lyricsAdamID, YES); // until music restarts
             } else if (![response.bodyData isKindOfClass:[NSData class]]) {
                 taskFailed = YES;
             } else {
@@ -5659,16 +6528,15 @@ static void DateLyricsFetchAppleTask(LyricsTask *task) {
                             taskFailed = YES;
                         } else {
                             DateLyricsPruneDiskCache();
-                            if (!hasWordTiming) {
-                                DateLyricsStartMusixmatchFallback(task.iTunesStoreID, task.fallbackTitle,
-                                    task.fallbackArtist, task.fallbackAlbum, task.fallbackDuration, DateLyricsSyncTierLine);
-                            }
+                            // a backup that started without apple's lines is not needed any more. it would also
+                            // accept versions of the song whose length is a little different.
+                            DateLyricsCancelProviderLookup(task.iTunesStoreID);
+                            if (!hasWordTiming) DateLyricsStartBackupForAppleTask(task, DateLyricsSyncTierLine);
                         }
                     } else {
                         taskFailed = (result != DateLyricsParseResultNoTiming);
                         if (result == DateLyricsParseResultNoTiming) {
                             DateLyricsSetUnsynchronizedLyricsID(task.lyricsAdamID, YES);
-                            DateLyricsDebugLog(@"[Parser] Marked lyricsAdamID=%ld as transcript-only; skipping retries", (long)task.lyricsAdamID);
                             DateLyricsStartMusixmatchFallback(task.iTunesStoreID, task.fallbackTitle,
                                 task.fallbackArtist, task.fallbackAlbum, task.fallbackDuration, DateLyricsSyncTierNone);
                         }
@@ -5679,12 +6547,13 @@ static void DateLyricsFetchAppleTask(LyricsTask *task) {
 
             if (taskFailed) {
                 task.retryCount++;
-                if (task.retryCount < 3) {
+                // the backup does not wait for apple's retries. apple still wins if one succeeds.
+                // it is asked for again at the end, in case it was stopped or had no connection.
+                if (task.retryCount == 1 || task.retryCount == 3 || !retry) DateLyricsStartBackupForAppleTask(task, DateLyricsSyncTierNone);
+                if (retry && task.retryCount < 3) {
                     NSTimeInterval retryDelay = 0.5 * (1 << (task.retryCount - 1));
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(retryDelay * NSEC_PER_SEC)), gLyricsQueue, ^{
                         if (!DateLyricsAppleTaskIsCurrent(task)) {
-                            DateLyricsDebugLog(@"[Apple] Dropping stale retry storeID=%ld adamID=%ld",
-                                               (long)task.iTunesStoreID, (long)task.lyricsAdamID);
                             return;
                         }
                         [gLyricsTaskQueue addObject:task];
@@ -5695,11 +6564,6 @@ static void DateLyricsFetchAppleTask(LyricsTask *task) {
                 }
             } else {
                 [gPendingLyricsIDs removeObject:@(task.lyricsAdamID)];
-            }
-
-            if (task.retryCount >= 3) {
-                DateLyricsStartMusixmatchFallback(task.iTunesStoreID, task.fallbackTitle,
-                    task.fallbackArtist, task.fallbackAlbum, task.fallbackDuration, DateLyricsSyncTierNone);
             }
 
             ProcessNextTask();
@@ -5733,6 +6597,12 @@ static void AddTaskToQueue(NSInteger iTunesStoreID, NSInteger lyricsAdamID, NSUR
     [gPendingLyricsIDs addObject:@(lyricsAdamID)];
 
     ProcessNextTask();
+    // music may not have a session yet, or the connection may be too weak to answer. both can take
+    // a minute, so start the backup and let apple's answer replace it if it still comes.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), gLyricsQueue, ^{
+        if (DateLyricsAppleTaskIsCurrent(task) && !task.retryCount && [gPendingLyricsIDs containsObject:@(task.lyricsAdamID)])
+            DateLyricsStartBackupForAppleTask(task, DateLyricsSyncTierNone);
+    });
 }
 
 %group DateLyricsPrimary
@@ -5872,7 +6742,6 @@ static void DateLyricsProcessNowPlayingClient(MRNowPlayingPlayerClient *client) 
             [[NSFileManager defaultManager] removeItemAtPath:lyricsFilePath error:nil];
             if (result == DateLyricsParseResultNoTiming) {
                 DateLyricsSetUnsynchronizedLyricsID(lyricsAdamID, YES);
-                DateLyricsDebugLog(@"[Parser] Marked cached lyricsAdamID=%ld as transcript-only; skipping fetch", (long)lyricsAdamID);
                 DateLyricsStartMusixmatchFallback(iTunesStoreID, fallbackTitle, fallbackArtist,
                     fallbackAlbum, fallbackDuration, DateLyricsSyncTierNone);
                 return;
@@ -5900,27 +6769,45 @@ static void DateLyricsProcessNowPlayingClient(MRNowPlayingPlayerClient *client) 
     gDateLyricsBacklightEnvironment = result;
     return result;
 }
-- (void)willBeginRenderSession:(id)session {
-    DateLyricsLogAODRender(self, @"begin", nil);
-    %orig;
-}
-- (void)invalidateContentForReason:(id)reason {
-    if (gDateLyricsDebugLogging) {
-        DateLyricsDebugLog(@"[AOD:INVALIDATE] seq=%lu aod=%d wall=%@ presentation=%@ reason=%@",
-            (unsigned long)gDateLyricsAODRefreshSequence, gDateLyricsAlwaysOnDisplay,
-            DateLyricsAODDateDescription(NSDate.date), DateLyricsAODDateDescription(
-                [self respondsToSelector:@selector(presentationDate)] ? self.presentationDate : nil), reason);
+- (void)requestDateSpecifiersForDateInterval:(NSDateInterval *)interval previousPresentationDate:(NSDate *)previous
+        shouldReset:(BOOL)reset completion:(void (^)(NSDateInterval *, NSArray *))completion {
+    BOOL ours = gDateLyricsEnabled && gDateLyricsAODEnabled && NSThread.isMainThread && completion &&
+        [interval isKindOfClass:NSDateInterval.class] &&
+        [NSClassFromString(@"BLSAlwaysOnDateSpecifier") instancesRespondToSelector:@selector(initWithDate:fidelity:)];
+    if (ours && !reset && !gDateLyricsAODTable) {
+        // the tweak was switched on in between. start over, so that the time up to here counts too.
+        completion(interval, @[]);
+        dispatch_async(dispatch_get_main_queue(), ^{ DateLyricsAskForNewAODPictures(@"switched on"); });
+        return;
     }
+    if (ours) { completion(interval, DateLyricsAODDates(interval, reset)); return; }
+    // the own answer of ios is one date in the distant past, which must not follow later ones.
+    if (gDateLyricsAODTable && !reset && completion) { completion(interval, @[]); return; }
+    gDateLyricsAODTable = nil;
+    gDateLyricsAODStamp = @{};
     %orig;
 }
-- (void)willEndRenderSession:(id)session {
-    DateLyricsLogAODRender(self, @"end", nil);
-    %orig;
-}
-- (void)updateToDateSpecifier:(id)specifier sceneContentsUpdated:(id)completion {
-    DateLyricsLogAODRender(self, @"update-before", specifier);
-    %orig;
-    DateLyricsLogAODRender(self, @"update-after", specifier);
+- (void)updateToDateSpecifier:(id)specifier sceneContentsUpdated:(void (^)(void))completion {
+    NSDate *date = NSThread.isMainThread && [specifier respondsToSelector:@selector(date)] ? [(BLSAlwaysOnDateSpecifier *)specifier date] : nil;
+    // the picture is taken as soon as the last part of the screen has answered, so answer when
+    // the new line has reached the render server. ios gives up after a second.
+    __block BOOL answered = NO;
+    void (^answer)(void) = ^{ if (!answered) { answered = YES; if (completion) completion(); } };
+    BOOL drawn = NO, waits = NO;
+    if (date) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        drawn = DateLyricsDrawAODFrame(date);
+        if (drawn) {
+            waits = [CATransaction respondsToSelector:@selector(addCommitHandler:forPhase:)] &&
+                [CATransaction addCommitHandler:^{ dispatch_async(dispatch_get_main_queue(), answer); } forPhase:5]; // after the commit
+            if (waits) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), answer);
+        }
+        [CATransaction commit];
+        if (drawn && !waits) [CATransaction flush];
+    }
+    void (^now)(void) = waits ? ^{} : answer;
+    %orig(specifier, now);
 }
 
 %end
@@ -5975,6 +6862,370 @@ static NSSet<_UIAnimatingLabel *> *DateLyricsAttachedDateLabels(void) {
         if (label) [labels addObject:label];
     }
     return labels;
+}
+
+static BOOL DateLyricsAODNative(void) {
+    return gDateLyricsAODServed && gDateLyricsAlwaysOnDisplay && DateLyricsMonotonicTime() >= gDateLyricsAODHandoffEnd;
+}
+
+// where the song is at any moment, now or later. it follows the same rules as the live clock,
+// see datelyricsreleaseclocklead, but changes nothing.
+static double DateLyricsElapsedAt(NSTimeInterval at) {
+    NSDictionary *anchor = gDateLyricsLocalAnchor;
+    double rate = MAX(0.0, [anchor[@"rate"] doubleValue]);
+    double back = MIN([anchor[@"slip"] doubleValue], MAX(0.0, at - [anchor[@"slipAt"] doubleValue]) * rate * 0.05);
+    return MAX(0.0, [anchor[@"elapsed"] doubleValue] + MAX(0.0, at - [anchor[@"atHostTime"] doubleValue]) * rate - back);
+}
+
+// the other way round: when the song gets to that point.
+static NSTimeInterval DateLyricsTimeOfElapsed(double elapsed) {
+    double rate = [gDateLyricsLocalAnchor[@"rate"] doubleValue];
+    NSTimeInterval at = [gDateLyricsLocalAnchor[@"atHostTime"] doubleValue] + (elapsed - [gDateLyricsLocalAnchor[@"elapsed"] doubleValue]) / rate;
+    if (at <= [gDateLyricsLocalAnchor[@"slipAt"] doubleValue]) return at;
+    for (int i = 0; i < 4; i++) at += (elapsed - DateLyricsElapsedAt(at)) / rate;
+    return at;
+}
+
+static BOOL DateLyricsAODHasLyrics(void) {
+    return gDateLyricsEnabled && gDateLyricsAODEnabled && gDateLyricsLocalAnchor && gDateLyricsCurrentScore.lines.count &&
+        gDateLyricsCurrentScore.trackId == [gDateLyricsLocalAnchor[@"trackId"] integerValue];
+}
+
+static _UIAnimatingLabel *DateLyricsAODLabel(void) {
+    _UIAnimatingLabel *label = nil;
+    for (_UIAnimatingLabel *candidate in DateLyricsAttachedDateLabels()) if (candidate.window && (!label || !candidate.hidden)) label = candidate;
+    return label;
+}
+
+// the fewest pieces that fit, about equally wide. each break is measured only once, because a
+// song can have a hundred long lines and ios asks for all of them while the display dims.
+static NSArray<NSValue *> *DateLyricsEvenSegments(NSString *text, UIFont *font, double full, double width) {
+    NSArray<NSNumber *> *breaks = DateLyricsLineBreaks(text);
+    NSUInteger count = breaks.count;
+    if (count < 2) return nil;
+    double *edges = (double *)calloc(count + 1, sizeof(double));
+    for (NSUInteger i = 0; i < count; i++)
+        edges[i + 1] = i + 1 == count ? full : MAX(edges[i], DateLyricsMeasuredLineWidth([text substringToIndex:breaks[i].unsignedIntegerValue], font));
+    NSMutableArray<NSValue *> *ranges = nil;
+    NSUInteger least = (NSUInteger)ceil(full / width);
+    for (NSUInteger most = least; !ranges && most <= least + 2; most++) {
+        // the narrowest limit that still gives this many pieces makes them about equal.
+        for (double limit = MAX(full / most, width * 0.4); !ranges && limit <= width; limit += width * 0.02) {
+            NSMutableArray<NSValue *> *found = [NSMutableArray array];
+            NSUInteger first = 0;
+            while (first < count && found.count < most) {
+                NSUInteger last = first;
+                while (last < count && edges[last + 1] - edges[first] <= limit) last++;
+                if (last == first) break; // one word is wider than this
+                NSUInteger from = first ? breaks[first - 1].unsignedIntegerValue : 0, to = breaks[last - 1].unsignedIntegerValue;
+                while (to > from && [NSCharacterSet.whitespaceAndNewlineCharacterSet characterIsMember:[text characterAtIndex:to - 1]]) to--;
+                [found addObject:[NSValue valueWithRange:NSMakeRange(from, to - from)]];
+                first = last;
+            }
+            if (first == count && found.count > 1) ranges = found;
+        }
+    }
+    free(edges);
+    return ranges;
+}
+
+// nothing scrolls on always-on: a long line is shown whole in smaller letters. only when those would
+// be too small to read, it is shown in parts at full size. returns [{text, loc, begin}], or nil.
+static NSArray<NSDictionary *> *DateLyricsAODParts(DateLyricsTimedLine *line, double end, _UIAnimatingLabel *label) {
+    if (line.isBreak) {
+        NSMutableArray<NSDictionary *> *dots = [NSMutableArray array];
+        for (NSUInteger i = 0; i < DateLyricsBreakDots; i++)
+            [dots addObject:@{@"text": DateLyricsBreakText(i + 1), @"begin": @(DateLyricsBreakDotTime(line.begin, line.end, i))}];
+        return dots;
+    }
+    if (!label || !line.text.length) return nil;
+    UIFont *font = DateLyricsConfiguredFontForLabel(label);
+    CGFloat width = DateLyricsSplitAvailableWidth(label);
+    NSString *key = [NSString stringWithFormat:@"%@|%.2f|%.1f|%.3f", font.fontName, font.pointSize, width, end];
+    static NSMapTable<DateLyricsTimedLine *, NSDictionary *> *known;
+    if (!known) known = [NSMapTable weakToStrongObjectsMapTable];
+    NSDictionary *saved = [known objectForKey:line];
+    if ([saved[@"key"] isEqual:key]) return saved[@"parts"];
+
+    CGFloat full = DateLyricsMeasuredLineWidth(line.text, font);
+    NSArray<NSValue *> *ranges = width > 1.0 && full * kDateLyricsAODSmallest > width ? DateLyricsEvenSegments(line.text, font, full, width) : nil;
+    NSMutableArray<NSDictionary *> *parts = [NSMutableArray array];
+    double length = MAX(0.0, end - line.begin);
+    if (!line.words.count) length = MIN(length, MAX(4.0, line.text.length / 8.0)); // see scrollduration
+    for (NSValue *value in ranges) {
+        NSRange range = value.rangeValue;
+        double begin = line.begin + (parts.count ? length * range.location / line.text.length : 0.0);
+        if (parts.count && line.characterRangesValid && DateLyricsLineHasWordTiming(line)) {
+            for (DateLyricsTimedWord *word in line.words) {
+                if (NSMaxRange(word.characterRange) <= range.location) continue;
+                begin = word.begin; break;
+            }
+        }
+        [parts addObject:@{@"text": [line.text substringWithRange:range], @"loc": @(range.location), @"begin": @(begin)}];
+    }
+    // too quick to read in parts: small letters are better then.
+    for (NSUInteger i = 0; i < parts.count; i++) {
+        double next = i + 1 < parts.count ? [parts[i + 1][@"begin"] doubleValue] : end;
+        if (next - [parts[i][@"begin"] doubleValue] < 0.8) { [parts removeAllObjects]; break; }
+    }
+    [known setObject:parts.count ? @{@"key": key, @"parts": [parts copy]} : @{@"key": key} forKey:line];
+    return parts.count ? [parts copy] : nil;
+}
+
+// when the next line starts, or when this one is over if it is the last.
+static double DateLyricsAODLineEnd(NSUInteger index) {
+    NSArray<DateLyricsTimedLine *> *lines = gDateLyricsCurrentScore.lines;
+    DateLyricsTimedLine *line = DateLyricsGetFilteredLine(lines[index]);
+    for (NSUInteger i = index + 1; i < lines.count; i++) {
+        DateLyricsTimedLine *next = DateLyricsGetFilteredLine(lines[i]);
+        if (next && next.begin > line.begin) return next.begin;
+    }
+    double end = line.end;
+    for (DateLyricsTimedWord *word in line.words) end = MAX(end, word.end);
+    return end;
+}
+
+static BOOL DateLyricsAODPauseHidden(NSTimeInterval now) {
+    return [gDateLyricsLocalAnchor[@"rate"] doubleValue] <= 0.0 && gDateLyricsPauseHideDeadline > 0.0 &&
+        now >= gDateLyricsPauseHideDeadline;
+}
+
+// the line to draw at a point in the song. below zero means no lyric, so the date shows.
+static NSDictionary *DateLyricsAODPayload(double elapsed) {
+    if (elapsed < 0.0 || !DateLyricsAODHasLyrics()) return nil;
+    elapsed += 0.01; // so that a line's own picture never rounds to the line before
+    NSInteger cursor = -1;
+    NSDictionary *payload = DateLyricsResolvePayload(gDateLyricsCurrentScore, elapsed, &cursor, NULL, NULL, YES);
+    payload = DateLyricsWithSmallLine(gDateLyricsCurrentScore, payload, elapsed, elapsed, NULL);
+    if (!payload || cursor < 0) return payload;
+    NSArray<NSDictionary *> *parts = DateLyricsAODParts(DateLyricsGetFilteredLine(gDateLyricsCurrentScore.lines[cursor]), DateLyricsAODLineEnd(cursor), DateLyricsAODLabel());
+    if (!parts) return payload;
+    NSMutableDictionary *partPayload = [payload mutableCopy];
+    for (NSDictionary *part in parts) if (!partPayload[@"part"] || [part[@"begin"] doubleValue] <= elapsed) {
+        partPayload[@"text"] = part[@"text"];
+        partPayload[@"part"] = part[@"begin"];
+        if (part[@"loc"]) partPayload[@"partLoc"] = part[@"loc"];
+    }
+    return [partPayload copy];
+}
+
+// every point in the song after one and up to another at which the line changes, in order.
+static NSArray<NSNumber *> *DateLyricsAODLineChanges(double after, double upTo) {
+    NSMutableArray<NSNumber *> *changes = [NSMutableArray array];
+    void (^add)(double) = ^(double elapsed) {
+        if (elapsed <= after || elapsed > upTo) return;
+        // nobody can read a line that is gone right away. the later one wins.
+        if (changes.count && elapsed - changes.lastObject.doubleValue < 0.3) [changes removeLastObject];
+        [changes addObject:@(elapsed)];
+    };
+    _UIAnimatingLabel *label = DateLyricsAODLabel();
+    // without its ad-lib a line can start after the one that follows it.
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    NSArray<DateLyricsTimedLine *> *lines = gDateLyricsCurrentScore.lines;
+    for (NSUInteger i = 0; i < lines.count; i++) if (DateLyricsGetFilteredLine(lines[i])) [order addObject:@(i)];
+    [order sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        double x = DateLyricsGetFilteredLine(lines[a.unsignedIntegerValue]).begin, y = DateLyricsGetFilteredLine(lines[b.unsignedIntegerValue]).begin;
+        return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame;
+    }];
+    double shown = -1.0, end = -1.0;
+    NSString *text = nil;
+    BOOL dimmer = NO;
+    for (NSNumber *index in order) {
+        DateLyricsTimedLine *line = DateLyricsGetFilteredLine(lines[index.unsignedIntegerValue]);
+        if (line.begin <= shown) continue;
+        if (line.begin > upTo) return changes;
+        shown = line.begin;
+        end = DateLyricsAODLineEnd(index.unsignedIntegerValue);
+        if (end <= after) { text = nil; continue; } // sung already
+        NSArray<NSDictionary *> *parts = DateLyricsAODParts(line, end, label);
+        if (!parts && (![text isEqualToString:line.text] || dimmer != line.isAdlib)) add(line.begin); // the same words again are the same picture
+        for (NSDictionary *part in parts) add([part[@"begin"] doubleValue]);
+        text = parts ? nil : line.text;
+        dimmer = line.isAdlib;
+    }
+    if (end > shown && shown >= 0.0) add(end + 2.0); // the date comes back, see the resolver
+    return changes;
+}
+
+// the same with the small lines, which come and go in their own time.
+static NSArray<NSNumber *> *DateLyricsAODChanges(double after, double upTo) {
+    NSMutableArray<NSNumber *> *changes = [DateLyricsAODLineChanges(after, upTo) mutableCopy];
+    for (DateLyricsTimedLine *small in gDateLyricsCurrentScore.smallLines) for (NSNumber *time in @[@(small.begin), @(small.end)]) {
+        double elapsed = time.doubleValue;
+        if (elapsed <= after || elapsed > upTo) continue;
+        NSUInteger at = 0;
+        while (at < changes.count && changes[at].doubleValue < elapsed) at++;
+        // the picture for a change this close shows it as well.
+        if (at < changes.count && changes[at].doubleValue - elapsed < 0.3) continue;
+        if (at && elapsed - changes[at - 1].doubleValue < 0.3) {
+            // one that is made a moment too early would not.
+            if (elapsed - changes[at - 1].doubleValue > 0.001) changes[at - 1] = time;
+            continue;
+        }
+        [changes insertObject:time atIndex:at];
+    }
+    return changes;
+}
+
+// everything the times depend on. small corrections of the clock are not worth new pictures.
+static NSDictionary *DateLyricsAODCurrentStamp(void) {
+    if (!DateLyricsAODHasLyrics()) return @{};
+    NSDictionary *anchor = gDateLyricsLocalAnchor;
+    double rate = MAX(0.0, [anchor[@"rate"] doubleValue]);
+    double elapsed = [anchor[@"elapsed"] doubleValue] - [anchor[@"slip"] doubleValue];
+    double wall = NSDate.date.timeIntervalSince1970 - DateLyricsMonotonicTime();
+    return @{@"track": anchor[@"trackId"] ?: @0, @"score": @(gDateLyricsScoreGeneration), @"rate": @(rate),
+        @"adlibs": @(DateLyricsAdlibSetting()), @"dots": @(gDateLyricsBreakDots ? gDateLyricsBreakStyle : -1), @"hide": @(rate > 0.0 ? 0.0 : gDateLyricsPauseHideDeadline),
+        @"start": @(rate > 0.0 ? wall + [anchor[@"atHostTime"] doubleValue] - elapsed / rate : elapsed)};
+}
+
+static BOOL DateLyricsAODStampStillGood(void) {
+    NSDictionary *now = DateLyricsAODCurrentStamp(), *old = gDateLyricsAODStamp;
+    if (now.count != old.count) return NO;
+    for (NSString *key in now) {
+        if ([key isEqualToString:@"start"] ? fabs([now[key] doubleValue] - [old[key] doubleValue]) > 0.15 : ![now[key] isEqual:old[key]]) return NO;
+    }
+    return YES;
+}
+
+static void DateLyricsAskForNewAODPictures(NSString *reason) {
+    if (![gDateLyricsBacklightEnvironment respondsToSelector:@selector(invalidateContentForReason:)]) return;
+    [gDateLyricsBacklightEnvironment invalidateContentForReason:[@"DateLyrics " stringByAppendingString:reason]];
+}
+
+// after a skip, a seek, a pause or late lyrics the prepared pictures are wrong. this is the only
+// thing that starts them over, once for everything that happens within a moment.
+static void DateLyricsCheckAODTimes(void) {
+    static BOOL waiting;
+    if (waiting || !DateLyricsAODNative()) return;
+    waiting = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{
+        waiting = NO;
+        if (DateLyricsAODNative() && !DateLyricsAODStampStillGood()) DateLyricsAskForNewAODPictures(@"song or position changed");
+    });
+}
+
+// the time of the song. a line that came in early just before the phone was locked is not taken back.
+static double DateLyricsAODNow(void) {
+    double elapsed = DateLyricsElapsedAt(DateLyricsMonotonicTime());
+    BOOL early = gDateLyricsEarlyLinePayload && gDateLyricsEarlyLineTrackId == [gDateLyricsLocalAnchor[@"trackId"] integerValue];
+    return early ? MAX(elapsed, gDateLyricsEarlyLineBegin) : elapsed;
+}
+
+// ios asks when our picture changes during a stretch of time, usually the next ten minutes. it
+// starts over after new pictures were asked for, and otherwise only wants what comes after.
+// the clock and the player have dates of their own, which this leaves alone.
+static NSArray *DateLyricsAODDates(NSDateInterval *interval, BOOL startOver) {
+    NSTimeInterval now = DateLyricsMonotonicTime();
+    NSDate *wall = NSDate.date;
+    if (startOver) {
+        gDateLyricsAODTable = [NSMutableArray array];
+        gDateLyricsAODStamp = DateLyricsAODCurrentStamp();
+    }
+    NSUInteger known = gDateLyricsAODTable.count;
+    void (^add)(NSDate *, double) = ^(NSDate *date, double elapsed) {
+        // in order, and never before the stretch that was asked for.
+        NSDate *earliest = known ? interval.startDate : [gDateLyricsAODTable.lastObject[@"date"] dateByAddingTimeInterval:0.05];
+        if (earliest && [date compare:earliest] == NSOrderedAscending) date = earliest;
+        [gDateLyricsAODTable addObject:@{@"date": date, @"elapsed": @(elapsed)}];
+    };
+    BOOL lyrics = DateLyricsAODHasLyrics();
+    if (!known) add([wall earlierDate:interval.startDate], lyrics && !DateLyricsAODPauseHidden(now) ? DateLyricsAODNow() : -1.0);
+    double last = [gDateLyricsAODTable.lastObject[@"elapsed"] doubleValue];
+    if (lyrics && last >= 0.0) {
+        NSTimeInterval end = now + [interval.endDate timeIntervalSinceDate:wall];
+        if ([gDateLyricsLocalAnchor[@"rate"] doubleValue] > 0.0) {
+            for (NSNumber *change in DateLyricsAODChanges(last, DateLyricsElapsedAt(end)))
+                add([wall dateByAddingTimeInterval:DateLyricsTimeOfElapsed(change.doubleValue) - now], change.doubleValue);
+        } else if (gDateLyricsPauseHideDeadline > now && gDateLyricsPauseHideDeadline <= end) {
+            add([wall dateByAddingTimeInterval:gDateLyricsPauseHideDeadline - now], -1.0);
+        }
+    }
+    gDateLyricsAODAsked = gDateLyricsAODServed = YES;
+    NSMutableArray *dates = [NSMutableArray array];
+    for (NSUInteger i = known; i < gDateLyricsAODTable.count; i++)
+        [dates addObject:[[NSClassFromString(@"BLSAlwaysOnDateSpecifier") alloc] initWithDate:gDateLyricsAODTable[i][@"date"] fidelity:2]]; // seconds
+    return dates;
+}
+
+// the fill into always-on needs the live labels. ios may redraw the screen for right now while it
+// runs, which is fine. only a picture prepared for later must not show a half-done fill, so then
+// they are made again. never do that on a normal lock: it flashes.
+static void DateLyricsBeginAODHandoff(BOOL fills) {
+    gDateLyricsAODServed = gDateLyricsAODDrawnInHandoff = gDateLyricsAODRedrawSeen = NO;
+    gDateLyricsAODBegan = DateLyricsMonotonicTime();
+    gDateLyricsAODHandoffEnd = fills ? gDateLyricsAODBegan + gDateLyricsAODEntry + 0.07 : 0.0;
+    NSTimeInterval began = gDateLyricsAODBegan;
+    // ios never asked for times: nothing will redraw a gap's picture or a long line's part, so both are shown whole.
+    if (!gDateLyricsAODAsked) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 81 * NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{
+        if (began != gDateLyricsAODBegan || gDateLyricsAODAsked || !gDateLyricsAlwaysOnDisplay || !gDateLyricsCurrentPayload) return;
+        gDateLyricsRenderGeneration++;
+        DateLyricsApplyCurrentLineToAllCoverSheets();
+        DateLyricsRequestAODRefresh(@"no dates asked");
+    });
+    if (!fills) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 95 * NSEC_PER_SEC / 100), dispatch_get_main_queue(), ^{
+        if (began != gDateLyricsAODBegan || !DateLyricsAODNative()) return;
+        DateLyricsScheduleTicker();
+        if (gDateLyricsAODDrawnInHandoff) DateLyricsAskForNewAODPictures(@"fill finished");
+    });
+}
+
+// draws the line for one prepared picture and says whether anything changed. the live line, its
+// clock and its cursor stay as they are.
+static BOOL DateLyricsDrawAODFrame(NSDate *date) {
+    if (!gDateLyricsAODAsked || !gDateLyricsAlwaysOnDisplay || !gDateLyricsAODEnabled || !DateLyricsRenderingActive()) return NO;
+    if (!gDateLyricsAODRedrawSeen && fabs(date.timeIntervalSinceNow) < 0.5) {
+        gDateLyricsAODRedrawSeen = YES;
+        gDateLyricsAODEntry = DateLyricsAODEntryForRedraw(DateLyricsMonotonicTime() - gDateLyricsAODBegan, gDateLyricsAODEntry);
+    }
+    BOOL kept = !gDateLyricsAODServed; // ios still has the dates from the last time
+    gDateLyricsAODServed = YES;
+    if (DateLyricsMonotonicTime() < gDateLyricsAODHandoffEnd) {
+        if (date.timeIntervalSinceNow > 0.5) gDateLyricsAODDrawnInHandoff = YES;
+        return NO;
+    }
+    BOOL good = DateLyricsAODStampStillGood();
+    if (kept || !good) DateLyricsCheckAODTimes();
+    // ios hands back one of the dates it was given, even for a picture where only the clock changes.
+    NSDictionary *entry = gDateLyricsAODTable.firstObject;
+    for (NSDictionary *next in gDateLyricsAODTable) {
+        if ([next[@"date"] timeIntervalSinceDate:date] > 0.001) break;
+        entry = next;
+    }
+    // the song just changed and new pictures are about to be asked for: show what is sung now.
+    double elapsed = entry ? [entry[@"elapsed"] doubleValue] : -1.0;
+    if (!good) elapsed = !DateLyricsAODHasLyrics() || DateLyricsAODPauseHidden(DateLyricsMonotonicTime()) ? -1.0 : DateLyricsAODNow();
+    NSDictionary *payload = DateLyricsAODPayload(elapsed);
+    if (gDateLyricsFrameActive && (payload == gDateLyricsFramePayload || [payload isEqual:gDateLyricsFramePayload])) return NO;
+    gDateLyricsFrameActive = YES;
+    gDateLyricsFramePayload = payload;
+    gDateLyricsRenderGeneration++;
+    [UIView performWithoutAnimation:^{
+        DateLyricsApplyCurrentLineToAllCoverSheets();
+        for (UIView *dateView in gDateLyricsDateViews) [dateView layoutIfNeeded];
+    }];
+    return YES;
+}
+
+// back to the line that is sung now. the labels may still show one from a picture for later.
+static void DateLyricsLeaveAODFrame(BOOL visible) {
+    // a quick lock and unlock: the live line never stopped.
+    BOOL live = !DateLyricsAODNative();
+    gDateLyricsAODServed = NO;
+    gDateLyricsAODHandoffEnd = 0.0;
+    if (live && !gDateLyricsFrameActive) return;
+    NSTimeInterval now = DateLyricsMonotonicTime();
+    BOOL hidden = !DateLyricsAODHasLyrics() || DateLyricsAODPauseHidden(now);
+    NSInteger cursor = -1;
+    double elapsed = DateLyricsAODNow();
+    gDateLyricsCurrentPayload = hidden ? nil : DateLyricsWithSmallLine(gDateLyricsCurrentScore,
+        DateLyricsResolvePayload(gDateLyricsCurrentScore, elapsed, &cursor, NULL, NULL, YES), elapsed, elapsed, NULL);
+    // the way back starts from what is on the glass right now. the display mode drops this picture after.
+    gDateLyricsFrameActive = visible;
+    gDateLyricsFramePayload = visible && !hidden ? DateLyricsAODPayload(DateLyricsAODNow()) : nil;
+    gDateLyricsRenderGeneration++;
+    if (visible) [UIView performWithoutAnimation:^{ DateLyricsApplyCurrentLineToAllCoverSheets(); }];
 }
 
 static UIView *DateLyricsFindWidgetHostView(UIView *view) {
@@ -6109,36 +7360,24 @@ static BOOL DateLyricsShouldSuppressStockDate(void) {
 
 static BOOL DateLyricsHasRenderableLyricPayload(void) {
     if (!gDateLyricsEnabled) return NO;
-    NSString *text = gDateLyricsCurrentPayload[@"text"];
+    NSString *text = DateLyricsCurrentRenderablePayload()[@"text"];
     return [text isKindOfClass:NSString.class] && text.length > 0;
 }
 
-static void DateLyricsInvalidateLabelRenderCache(_UIAnimatingLabel *label, DateLyricsCacheInvalidationReason reason) {
+static void DateLyricsInvalidateLabelRenderCache(_UIAnimatingLabel *label) {
     if (![label isKindOfClass:UILabel.class]) return;
     objc_setAssociatedObject(label, kDateLyricsRenderCacheKey, nil, OBJC_ASSOCIATION_ASSIGN);
-
-    gDateLyricsCacheForced++;
-    switch (reason) {
-        case DateLyricsCacheInvalidationReasonInitialAttach: gDateLyricsCacheReasonInitialAttach++; break;
-        case DateLyricsCacheInvalidationReasonStockRestore: gDateLyricsCacheReasonStockRestore++; break;
-        case DateLyricsCacheInvalidationReasonTransitionCompletion: gDateLyricsCacheReasonTransitionCompletion++; break;
-        case DateLyricsCacheInvalidationReasonExternalContentChanged: gDateLyricsCacheReasonExternal++; break;
-    }
 }
 
 static BOOL DateLyricsApplyDateLabel(_UIAnimatingLabel *label) {
     if (!label) return NO;
-    BOOL layoutApplied = [label _amlApplyCurrentLyric];
-    if (layoutApplied) gDateLyricsCacheLayoutApplies++;
-    return layoutApplied;
+    return [label _amlApplyCurrentLyric];
 }
 
-static BOOL DateLyricsForceApplyDateLabel(_UIAnimatingLabel *label, DateLyricsCacheInvalidationReason reason) {
+static BOOL DateLyricsForceApplyDateLabel(_UIAnimatingLabel *label) {
     if (!label) return NO;
-    DateLyricsInvalidateLabelRenderCache(label, reason);
-    BOOL layoutApplied = [label _amlApplyCurrentLyric];
-    if (layoutApplied) gDateLyricsCacheLayoutApplies++;
-    return layoutApplied;
+    DateLyricsInvalidateLabelRenderCache(label);
+    return [label _amlApplyCurrentLyric];
 }
 
 
@@ -6147,8 +7386,8 @@ static void DateLyricsResetHybridVisibilityIfNeeded(CSProminentSubtitleDateView 
     if (![objc_getAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey) boolValue]) return;
     if (DateLyricsFindMatchingWidgetSlotForDateView(dateView)) return;
 
-    NSNumber *originalHidden = objc_getAssociatedObject(dateView, kDateLyricsOriginalHiddenKey);
-    dateView.hidden = originalHidden ? originalHidden.boolValue : NO;
+    // the widget is gone and ios has already decided whether the date is shown. a value saved
+    // under the old wallpaper would hide it again.
     objc_setAssociatedObject(dateView, kDateLyricsOriginalHiddenKey, nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey, nil, OBJC_ASSOCIATION_ASSIGN);
 }
@@ -6163,7 +7402,6 @@ static BOOL DateLyricsLabelHasResidualLyricState(_UIAnimatingLabel *label) {
         objc_getAssociatedObject(label, kDateLyricsOriginalNumberOfLinesKey) ||
         objc_getAssociatedObject(label, kDateLyricsOriginalAdjustsFontSizeKey) ||
         objc_getAssociatedObject(label, kDateLyricsOriginalLineBreakModeKey) ||
-        objc_getAssociatedObject(label, kDateLyricsOriginalTextAlignmentKey) ||
         objc_getAssociatedObject(label, kDateLyricsOriginalClipsToBoundsKey) ||
         objc_getAssociatedObject(label, kDateLyricsOutgoingSnapshotKey) ||
         objc_getAssociatedObject(label, kDateLyricsFrozenFrameKey) ||
@@ -6178,8 +7416,18 @@ static BOOL DateLyricsLabelHasResidualLyricState(_UIAnimatingLabel *label) {
 static void DateLyricsRestoreSystemDateLabel(_UIAnimatingLabel *label) {
     if (![label isKindOfClass:UILabel.class]) return;
     if (!DateLyricsLabelHasResidualLyricState(label)) return;
+    UIView *leavingLine = nil;
+    if ([objc_getAssociatedObject(label, kDateLyricsLabelShowingLyricKey) boolValue] && !objc_getAssociatedObject(label, kDateLyricsDisplayMorphKey) &&
+        !objc_getAssociatedObject(label, kDateLyricsFrozenFrameKey) && DateLyricsFindAncestorDateView(label) && DateLyricsPlaceIsWatched(label)) {
+        UIView *track = objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey);
+        leavingLine = track ? DateLyricsDetachMarquee(label) : DateLyricsBuildOutgoingFillReplica(label) ?: DateLyricsCopyOfPlace(label, label);
+    }
     DateLyricsCancelDisplayMorph(label);
     DateLyricsRemoveProgressOverlay(label);
+    DateLyricsRemoveBreakPicture(label);
+    if (leavingLine && [objc_getAssociatedObject(DateLyricsFindAncestorDateView(label), kDateLyricsForcedWidgetDateVisibleKey) boolValue])
+        leavingLine = DateLyricsSmallLineLeavesWith(label, leavingLine);
+    DateLyricsRemoveSmallLine(label, DateLyricsSmallLineMoves(label));
     UIView *outgoingSnapshot = objc_getAssociatedObject(label, kDateLyricsOutgoingSnapshotKey);
     [outgoingSnapshot removeFromSuperview];
     objc_setAssociatedObject(label, kDateLyricsOutgoingSnapshotKey, nil, OBJC_ASSOCIATION_ASSIGN);
@@ -6188,7 +7436,7 @@ static void DateLyricsRestoreSystemDateLabel(_UIAnimatingLabel *label) {
     objc_setAssociatedObject(label, kDateLyricsLabelShowingLyricKey, nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(label, kDateLyricsLastRenderedAttrTextKey, nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(label, kDateLyricsLastRenderedTextKey, nil, OBJC_ASSOCIATION_ASSIGN);
-    DateLyricsInvalidateLabelRenderCache(label, DateLyricsCacheInvalidationReasonStockRestore);
+    DateLyricsInvalidateLabelRenderCache(label);
     objc_setAssociatedObject(label, @selector(_amlApplyCurrentLyric), nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(label, @selector(previousLineId), nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(label, kDateLyricsAnimatingTransitionKey, nil, OBJC_ASSOCIATION_ASSIGN);
@@ -6218,6 +7466,7 @@ static void DateLyricsRestoreSystemDateLabel(_UIAnimatingLabel *label) {
     if (origColor) {
         label.textColor = origColor;
         objc_setAssociatedObject(label, kDateLyricsOriginalTextColorKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(label, kDateLyricsAdlibLineKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
 
     id origNumLines = objc_getAssociatedObject(label, kDateLyricsOriginalNumberOfLinesKey);
@@ -6231,14 +7480,12 @@ static void DateLyricsRestoreSystemDateLabel(_UIAnimatingLabel *label) {
         label.adjustsFontSizeToFitWidth = [origAdjusts boolValue];
         objc_setAssociatedObject(label, kDateLyricsOriginalAdjustsFontSizeKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
-
-
-
-    NSNumber *origAlignment = objc_getAssociatedObject(label, kDateLyricsOriginalTextAlignmentKey);
-    if (origAlignment) {
-        label.textAlignment = (NSTextAlignment)origAlignment.integerValue;
-        objc_setAssociatedObject(label, kDateLyricsOriginalTextAlignmentKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    NSNumber *origScale = objc_getAssociatedObject(label, kDateLyricsOriginalMinimumScaleKey);
+    if (origScale) {
+        label.minimumScaleFactor = origScale.doubleValue;
+        objc_setAssociatedObject(label, kDateLyricsOriginalMinimumScaleKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
+
     id origLineBreak = objc_getAssociatedObject(label, kDateLyricsOriginalLineBreakModeKey);
     if (origLineBreak) {
         label.lineBreakMode = (NSLineBreakMode)[origLineBreak integerValue];
@@ -6258,7 +7505,6 @@ static void DateLyricsRestoreSystemDateLabel(_UIAnimatingLabel *label) {
     }
 
     label.hidden = NO;
-    if (![objc_getAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey) boolValue]) dateView.hidden = NO;
     // the saved date is a formatting backup for detached labels, not the
     // current system date. avoid feeding old/nil/current strings through the
     // native animating label during the same restore.
@@ -6271,10 +7517,34 @@ static void DateLyricsRestoreSystemDateLabel(_UIAnimatingLabel *label) {
     }];
     [label.layer removeAllAnimations];
     objc_setAssociatedObject(dateView, kDateLyricsRestoringStockDateKey, nil, OBJC_ASSOCIATION_ASSIGN);
-    DateLyricsDebugLog(@"[STOCK:RESTORE] label=%p text='%@' subviews=%lu parentViews=%lu",
-        label, label.attributedText.string ?: label.text, (unsigned long)label.subviews.count,
-        (unsigned long)label.superview.subviews.count);
+    // a widget may be about to take the place back. it is the one to come in then.
+    if (leavingLine && [objc_getAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey) boolValue]) {
+        [objc_getAssociatedObject(dateView, kDateLyricsLeavingDateKey) removeFromSuperview];
+        leavingLine.hidden = YES; // until the widget is there
+        objc_setAssociatedObject(dateView, kDateLyricsLeavingDateKey, leavingLine, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else DateLyricsBringBack(label, label, leavingLine);
 
+}
+
+// gives the place back to a widget that made room for the lyric.
+static void DateLyricsRestoreWidgetSlot(UIView *widgetSlot, CSProminentSubtitleDateView *dateView) {
+    if (![objc_getAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey) boolValue]) return;
+    // after a switch to a lock screen with the normal date, a widget elsewhere must not hide it.
+    if (!objc_getAssociatedObject(widgetSlot, kDateLyricsOriginalHiddenKey) && !DateLyricsWidgetSlotMatchesDateSlot(widgetSlot, dateView)) return;
+    NSNumber *originalHidden = objc_getAssociatedObject(dateView, kDateLyricsOriginalHiddenKey);
+    if (originalHidden) {
+        dateView.hidden = originalHidden.boolValue;
+        objc_setAssociatedObject(dateView, kDateLyricsOriginalHiddenKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
+    DateLyricsSetWidgetDateSlotHidden(widgetSlot.superview, dateView, NO);
+    objc_setAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    UIView *leavingLine = objc_getAssociatedObject(dateView, kDateLyricsLeavingDateKey);
+    objc_setAssociatedObject(dateView, kDateLyricsLeavingDateKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    if (leavingLine && !widgetSlot.hidden && widgetSlot.window) {
+        leavingLine.hidden = NO;
+        leavingLine.frame = [widgetSlot.superview convertRect:leavingLine.frame fromView:dateView];
+        DateLyricsBringBack(widgetSlot, DateLyricsFindAnimatingLabel(dateView), leavingLine);
+    } else [leavingLine removeFromSuperview];
 }
 
 static void DateLyricsUpdateWidgetDateView(UIView *widgetSlot) {
@@ -6291,21 +7561,17 @@ static void DateLyricsUpdateWidgetDateView(UIView *widgetSlot) {
     if (!gDateLyricsEnabled) hasLyric = NO;
 
     if (!hasLyric) {
-        if ([objc_getAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey) boolValue]) {
-            NSNumber *originalHidden = objc_getAssociatedObject(dateView, kDateLyricsOriginalHiddenKey);
-            if (originalHidden) {
-                dateView.hidden = originalHidden.boolValue;
-                objc_setAssociatedObject(dateView, kDateLyricsOriginalHiddenKey, nil, OBJC_ASSOCIATION_ASSIGN);
-            }
-            DateLyricsSetWidgetDateSlotHidden(widgetSlot.superview, dateView, NO);
-            objc_setAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey, nil, OBJC_ASSOCIATION_ASSIGN);
-        }
+        DateLyricsRestoreWidgetSlot(widgetSlot, dateView);
         return;
     }
+    // the widget row under the clock does not share the date's place and never has to make room.
+    if (!DateLyricsWidgetSlotMatchesDateSlot(widgetSlot, dateView)) return;
 
     BOOL wasForced = [objc_getAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey) boolValue];
     if (wasForced && widgetSlot.hidden && !dateView.hidden) return;
 
+    _UIAnimatingLabel *label = DateLyricsFindAnimatingLabel(dateView);
+    UIView *leavingWidget = wasForced || !dateView.hidden || widgetSlot.hidden ? nil : DateLyricsCopyOfPlace(widgetSlot, label);
     if (!wasForced && !objc_getAssociatedObject(dateView, kDateLyricsOriginalHiddenKey)) {
         objc_setAssociatedObject(dateView, kDateLyricsOriginalHiddenKey, @(dateView.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -6315,19 +7581,35 @@ static void DateLyricsUpdateWidgetDateView(UIView *widgetSlot) {
     }
     objc_setAssociatedObject(dateView, kDateLyricsForcedWidgetDateVisibleKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!wasForced) {
-        DateLyricsForceApplyDateLabel(DateLyricsFindAnimatingLabel(dateView), DateLyricsCacheInvalidationReasonInitialAttach);
+        // a lyric that is still leaving goes on doing so.
+        UIView *returning = leavingWidget ? objc_getAssociatedObject(label, kDateLyricsReturningKey) : nil;
+        if (returning) objc_setAssociatedObject(label, kDateLyricsReturningKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        DateLyricsForceApplyDateLabel(label);
+        if (returning) objc_setAssociatedObject(label, kDateLyricsReturningKey, returning, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [dateView setNeedsLayout];
+        if (leavingWidget && label.superview && !objc_getAssociatedObject(label, kDateLyricsAnimatingTransitionKey)) {
+            [dateView layoutIfNeeded];
+            NSUInteger generation = DateLyricsBeginLabelTransition(label);
+            leavingWidget.frame = [label.superview convertRect:leavingWidget.frame fromView:widgetSlot.superview];
+            [label.superview insertSubview:leavingWidget belowSubview:label];
+            objc_setAssociatedObject(label, kDateLyricsOutgoingSnapshotKey, leavingWidget, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UIView *track = objc_getAssociatedObject(label, kDateLyricsMarqueeContainerKey);
+            if (track) label.alpha = 0.0;
+            DateLyricsFinishLabelTransitionAfterDelay(label, generation, DateLyricsRunLineChange(leavingWidget, track ?: label, label, 0.0, HUGE_VAL, NO));
+        }
     }
-    [dateView setNeedsLayout];
 }
 
-static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
+static void DateLyricsSetCoverSheetVisible(BOOL visible) {
     if (gDateLyricsCoverSheetVisible == visible) return;
+    if (gDateLyricsScrubbing) DateLyricsScrubRestore();
     gDateLyricsCoverSheetVisible = visible;
+    gDateLyricsCoverSheetSince = DateLyricsMonotonicTime();
     ++gDateLyricsRenderGeneration;
     ++gDateLyricsDisplayModeRequestGeneration;
-    DateLyricsDebugLog(@"[VISIBILITY] visible=%d screen=%d aod=%d reason=%@", visible, gDateLyricsScreenIsOn, gDateLyricsAlwaysOnDisplay, reason);
     // uikit may retire the interactive coversheet while native aod continues
     // displaying its cached scene. its disappearance is not a display-off event.
+    DateLyricsUpdateMusic();
     if (!DateLyricsRenderingActive()) {
         DateLyricsCancelTicker();
         DateLyricsSuspendPauseHideTimer();
@@ -6337,6 +7619,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
             DateLyricsCancelLabelTransition(label);
             DateLyricsStopMarquee(label);
             DateLyricsRemoveProgressOverlay(label);
+            DateLyricsRemoveSmallLine(label, NO);
         }
         return;
     }
@@ -6350,19 +7633,19 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
 %hook CSCoverSheetViewController
 - (void)viewWillAppear:(BOOL)animated {
     // resume before uikit draws even the first sliver of an interactive reveal.
-    DateLyricsSetCoverSheetVisible(YES, @"will appear");
+    DateLyricsSetCoverSheetVisible(YES);
     %orig;
 }
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     // a cancelled interactive dismissal also ends in didappear.
-    DateLyricsSetCoverSheetVisible(YES, @"did appear");
+    DateLyricsSetCoverSheetVisible(YES);
 }
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
     // do not stop at willdisappear: its pixels are still visible while sliding
     // away, and an interactive gesture can be cancelled.
-    DateLyricsSetCoverSheetVisible(NO, @"did disappear");
+    DateLyricsSetCoverSheetVisible(NO);
 }
 %end
 
@@ -6374,8 +7657,11 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         if (gDateLyricsDateViews) [gDateLyricsDateViews removeObject:self];
         _UIAnimatingLabel *label = DateLyricsFindAnimatingLabel(self);
         DateLyricsCancelDisplayMorph(label);
+        DateLyricsCancelLabelTransition(label);
         DateLyricsStopMarquee(label);
         DateLyricsRemoveProgressOverlay(label);
+        DateLyricsRemoveBreakPicture(label);
+        DateLyricsRemoveSmallLine(label, NO);
         if (gDateLyricsDateViews.count == 0 && gDateLyricsWidgetSlots.count == 0) {
             DateLyricsCancelTicker();
             DateLyricsSuspendPauseHideTimer();
@@ -6383,8 +7669,9 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         return;
     }
     if (gDateLyricsDateViews) [gDateLyricsDateViews addObject:self];
+    objc_setAssociatedObject(self, kDateLyricsSeenSinceKey, @(DateLyricsMonotonicTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DateLyricsResetHybridVisibilityIfNeeded(self);
-    DateLyricsForceApplyDateLabel(DateLyricsFindAnimatingLabel(self), DateLyricsCacheInvalidationReasonInitialAttach);
+    DateLyricsForceApplyDateLabel(DateLyricsFindAnimatingLabel(self));
     DateLyricsScheduleTicker();
     [self setNeedsLayout];
 }
@@ -6439,16 +7726,11 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
     if (lyricActive) {
         DateLyricsApplyDateLabel(label);
     } else {
-        DateLyricsForceApplyDateLabel(label, DateLyricsCacheInvalidationReasonInitialAttach);
+        DateLyricsForceApplyDateLabel(label);
     }
 }
 
 - (void)setDate:(id)date {
-    if (gDateLyricsDebugLogging && gDateLyricsAlwaysOnDisplay) {
-        DateLyricsDebugLog(@"[AOD:DATEVIEW] seq=%lu wall=%@ applied=%@ line=%@",
-            (unsigned long)gDateLyricsAODRefreshSequence, DateLyricsAODDateDescription(NSDate.date),
-            DateLyricsAODDateDescription(date), gDateLyricsCurrentPayload[@"lineId"] ?: @"-");
-    }
     %orig;
     if ([objc_getAssociatedObject(self, kDateLyricsRestoringStockDateKey) boolValue]) return;
     _UIAnimatingLabel *label = DateLyricsFindAnimatingLabel(self);
@@ -6457,7 +7739,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
     if (lyricActive) {
         DateLyricsApplyDateLabel(label);
     } else {
-        DateLyricsForceApplyDateLabel(label, DateLyricsCacheInvalidationReasonInitialAttach);
+        DateLyricsForceApplyDateLabel(label);
     }
 }
 
@@ -6472,6 +7754,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         return;
     }
     if (gDateLyricsWidgetSlots) [gDateLyricsWidgetSlots addObject:self];
+    objc_setAssociatedObject(self, kDateLyricsSeenSinceKey, @(DateLyricsMonotonicTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     DateLyricsUpdateWidgetDateView(self);
 }
 
@@ -6485,6 +7768,33 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
 %end
 
 %hook _UIAnimatingLabel
+
+- (void)layoutSubviews {
+    %orig;
+    DateLyricsPlaceBreakPicture(self);
+}
+
+// ios recolours the date when the wallpaper behind it changes, for example under a big album
+// artwork. that paints every letter alike, also the words that are not sung yet.
+- (void)setTextColor:(UIColor *)color {
+    if (!color || ![objc_getAssociatedObject(self, kDateLyricsIsDateLabelKey) boolValue] ||
+        ![objc_getAssociatedObject(self, kDateLyricsLabelShowingLyricKey) boolValue] ||
+        [objc_getAssociatedObject(self, kDateLyricsApplyingLyricContentKey) boolValue]) {
+        %orig;
+        return;
+    }
+    NSAttributedString *letters = [self.attributedText copy];
+    BOOL sameColor = [color isEqual:objc_getAssociatedObject(self, kDateLyricsOriginalTextColorKey)];
+    %orig;
+    objc_setAssociatedObject(self, kDateLyricsOriginalTextColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (letters.length) DateLyricsApplyLabelContent(self, letters.string, DateLyricsRecolored(letters, DateLyricsBaseTextColorForLabel(self)), NO);
+    if (sameColor) return;
+    // the bright part and a long line's own copy take the new colour too.
+    DateLyricsRecolorDisplayMorph(self);
+    objc_setAssociatedObject(self, kDateLyricsLastRenderedAttrTextKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(self, kDateLyricsLastRenderedTextKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    DateLyricsForceApplyDateLabel(self);
+}
 
 // these setters fire for every _uianimatinglabel in springboard, not just ours, so
 // the very first thing they must do is cheaply establish that this is our label.
@@ -6526,7 +7836,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         self.attributedText = cleanStr;
         return;
     }
-    DateLyricsInvalidateLabelRenderCache(self, DateLyricsCacheInvalidationReasonExternalContentChanged);
+    DateLyricsInvalidateLabelRenderCache(self);
     [UIView performWithoutAnimation:^{
         %orig;
     }];
@@ -6548,7 +7858,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         %orig(cleanStr);
         return;
     }
-    DateLyricsInvalidateLabelRenderCache(self, DateLyricsCacheInvalidationReasonExternalContentChanged);
+    DateLyricsInvalidateLabelRenderCache(self);
     [UIView performWithoutAnimation:^{
         %orig;
     }];
@@ -6556,6 +7866,13 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
 
 %new
 - (BOOL)_amlApplyCurrentLyric {
+    BOOL layoutNeeded = [self _amlApplyMainLine];
+    DateLyricsUpdateSmallLine(self);
+    return layoutNeeded;
+}
+
+%new
+- (BOOL)_amlApplyMainLine {
     if (!DateLyricsRenderingActive()) {
         return YES;
     }
@@ -6570,6 +7887,10 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         DateLyricsRestoreSystemDateLabel(self);
         return YES;
     }
+
+    // the date leaves like a line before the first one. it has to be copied before anything changes.
+    BOOL wasDate = ![objc_getAssociatedObject(self, kDateLyricsLabelShowingLyricKey) boolValue];
+    UIView *leavingDate = wasDate && !objc_getAssociatedObject(self, kDateLyricsFrozenFrameKey) ? DateLyricsCopyOfPlace(self, self) : nil;
 
     // widen the content-sized stock label before its first lyric render.
     // waiting for layoutsubviews creates a narrow frame and then a visible jump.
@@ -6590,7 +7911,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
     BOOL isShowingLyric = [objc_getAssociatedObject(self, kDateLyricsLabelShowingLyricKey) boolValue];
     NSDictionary *renderCache = objc_getAssociatedObject(self, kDateLyricsRenderCacheKey);
     NSUInteger appliedStyleGeneration = [objc_getAssociatedObject(self, kDateLyricsAppliedStyleGenerationKey) unsignedIntegerValue];
-    BOOL styleNeedsApply = appliedStyleGeneration != gDateLyricsStyleGeneration;
+    BOOL styleNeedsApply = appliedStyleGeneration != gDateLyricsStyleGeneration, styleChanged = styleNeedsApply;
     UIFont *cachedFont = renderCache[@"font"];
     UITraitCollection *cachedTraits = renderCache[@"traits"];
     NSString *cachedDisplayText = renderCache[@"displayText"];
@@ -6628,26 +7949,13 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         !styleNeedsApply && !sizingChanged && [cachedFont isEqual:configuredFont] &&
         [cachedTraits isEqual:self.traitCollection] && labelMatchesCache && lineMatchesCache && marqueeReady;
 
-    if (!cacheMatches && gDateLyricsDebugLogging) {
-        DateLyricsDebugLog(@"[CACHE] miss showing=%d gen=%d styleGen=%d width=%d style=%d "
-                            "sizing=%d font=%d traits=%d labelText=%d line=%d marquee=%d",
-            isShowingLyric,
-            [renderCache[@"generation"] unsignedIntegerValue] == gDateLyricsRenderGeneration,
-            [renderCache[@"styleGeneration"] unsignedIntegerValue] == appliedStyleGeneration,
-            fabs([renderCache[@"width"] doubleValue] - CGRectGetWidth(self.bounds)) < 0.5,
-            !styleNeedsApply, !sizingChanged,
-            [cachedFont isEqual:configuredFont],
-            [cachedTraits isEqual:self.traitCollection],
-            labelMatchesCache, lineMatchesCache, marqueeReady);
-    }
     if (cacheMatches) {
-        gDateLyricsCacheHits++;
         return NO;
     }
-    gDateLyricsCacheMisses++;
     BOOL layoutNeeded = NO;
 
-    if (payload && !gDateLyricsShowAdlibs && ![payload[@"wordTimed"] boolValue]) {
+    objc_setAssociatedObject(self, kDateLyricsAdlibLineKey, payload[@"adlib"], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (payload && !gDateLyricsShowAdlibs && !gDateLyricsAdlibLines && ![payload[@"wordTimed"] boolValue]) {
         NSString *rawText = payload[@"text"];
         NSString *strippedText = DateLyricsStripParentheses(rawText) ?: @"";
         if (![strippedText isEqualToString:rawText]) {
@@ -6686,7 +7994,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
     // a later split segment is a new visible lyric. retire the old handoff
     // before its frozen glyphs can overlap that segment's normal transition.
     if (displayMorph && gDateLyricsSplitLongLines && !gDateLyricsAlwaysOnDisplay &&
-        !gDateLyricsDisplayWakeInProgress && ![displayMorph.text isEqualToString:lyric]) {
+        !gDateLyricsDisplayWakeInProgress && ![displayMorph.shown ?: displayMorph.text isEqualToString:lyric]) {
         if (DateLyricsDisplayMorphCanContinue(displayMorph)) continuingHandoffDeadline = displayMorph.deadline;
         DateLyricsCancelDisplayMorph(self);
         displayMorph = nil;
@@ -6738,14 +8046,18 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
     }
 
     // progressivemode: fill animation is available for this label context.
-    BOOL progressiveMode = DateLyricsProgressiveFillAvailable() &&
+    BOOL progressiveMode = DateLyricsProgressiveFillAvailable() && !DateLyricsTextIsRightToLeft(lyric) &&
         self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight;
-    // progressiveactive: a segment is actually firing right now (drives overlay renderer).
+    // progressiveactive: the overlay has something to show (drives overlay renderer).
     NSArray *progressSegmentsForEligibility = renderPayload[@"progressSegments"];
-    BOOL progressiveActive = progressiveMode && hasWordTiming &&
+    BOOL swept = progressiveMode && renderPayload[@"sweep"] != nil;
+    BOOL progressiveActive = swept || (progressiveMode && hasWordTiming &&
         [progressSegmentsForEligibility isKindOfClass:NSArray.class] &&
-        progressSegmentsForEligibility.count > 0;
-    if (gDateLyricsWordHighlighting && hasWordTiming) {
+        progressSegmentsForEligibility.count > 0);
+    BOOL isBreak = [renderPayload[@"break"] boolValue];
+    if (isBreak) {
+        attrDisplayText = DateLyricsClearText(lyric);
+    } else if (hasWordTiming) {
         NSMutableAttributedString *mAttrStr = [[NSMutableAttributedString alloc] initWithString:lyric];
 
         UIColor *textColor = DateLyricsBaseTextColorForLabel(self);
@@ -6775,19 +8087,19 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
 
         // opacity is the sole highlight style: dim upcoming syllables and retain
         // the normal colour for the spoken portion of the line.
-        UIColor *dimmedColor = [textColor colorWithAlphaComponent:0.35];
+        UIColor *dimmedColor = DateLyricsUnsungColor(textColor);
         BOOL finished = [renderPayload[@"finished"] boolValue];
         BOOL started = renderPayload[@"started"] ? [renderPayload[@"started"] boolValue] : YES;
-        if (finished) {
+        if (finished && !swept) {
             [mAttrStr addAttribute:NSForegroundColorAttributeName value:textColor range:NSMakeRange(0, lyric.length)];
-        } else if (!started) {
+        } else if (!started || swept) {
             [mAttrStr addAttribute:NSForegroundColorAttributeName value:dimmedColor range:NSMakeRange(0, lyric.length)];
         } else {
             [mAttrStr addAttribute:NSForegroundColorAttributeName value:dimmedColor range:NSMakeRange(0, lyric.length)];
 
             if (progressiveMode) {
                 // progressive mode: the gradient overlay owns the active word.
-                // only brighten words that have been fully sung — never the active one.
+                // only brighten words that have been fully sung, never the active one.
                 if ([renderPayload[@"completedRanges"] isKindOfClass:NSArray.class]) {
                     for (NSDictionary *entry in renderPayload[@"completedRanges"]) {
                         NSRange completed = NSMakeRange([entry[@"loc"] unsignedIntegerValue], [entry[@"len"] unsignedIntegerValue]);
@@ -6799,7 +8111,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
                     [mAttrStr addAttribute:NSForegroundColorAttributeName value:textColor range:completedRange];
                 }
             } else {
-                // non-progressive fallback: plain word-by-word highlight.
+                // right-to-left lines cannot be filled, so their words light up one by one.
                 if (highlightRange.location != NSNotFound && highlightRange.length > 0) {
                     [mAttrStr addAttribute:NSForegroundColorAttributeName value:textColor range:highlightRange];
                 }
@@ -6821,7 +8133,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         objc_setAssociatedObject(self, kDateLyricsOriginalNumberOfLinesKey, @(self.numberOfLines), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(self, kDateLyricsOriginalAdjustsFontSizeKey, @(self.adjustsFontSizeToFitWidth), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(self, kDateLyricsOriginalLineBreakModeKey, @(self.lineBreakMode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(self, kDateLyricsOriginalTextAlignmentKey, @(self.textAlignment), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, kDateLyricsOriginalMinimumScaleKey, @(self.minimumScaleFactor), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(self, kDateLyricsOriginalClipsToBoundsKey, @(self.clipsToBounds), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
         if (self.attributedText) {
@@ -6838,23 +8150,14 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
     if (!isTransitioning) {
         self.font = configuredFont;
         self.numberOfLines = 1;
-        self.adjustsFontSizeToFitWidth = NO;
-        NSNumber *originalAlignment = objc_getAssociatedObject(self, kDateLyricsOriginalTextAlignmentKey);
-        // match the finished marquee viewport: the final glyph touches the
-        // right edge, and the leading overflow is clipped with no ellipsis.
-        // keep the same tail layout during wake backfill until marquee rejoins.
-        BOOL anchorAODTail = DateLyricsAODTailMatchesCurrentLine() && (gDateLyricsAlwaysOnDisplay ||
-            objc_getAssociatedObject(self, kDateLyricsDisplayMorphKey) != nil) && gDateLyricsMarqueeEnabled &&
-            !gDateLyricsSplitLongLines &&
-            self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight &&
-            DateLyricsMeasuredLineWidth(lyric, configuredFont) > CGRectGetWidth(self.bounds) + 0.5;
-        self.textAlignment = anchorAODTail ? NSTextAlignmentRight :
-            (originalAlignment ? (NSTextAlignment)originalAlignment.integerValue : self.textAlignment);
-        self.lineBreakMode = NSLineBreakByTruncatingTail;
+        // a long line on always-on is drawn by a track of its own, see the hold below. the label is
+        // only a fallback.
+        self.adjustsFontSizeToFitWidth = gDateLyricsAlwaysOnDisplay;
+        if (gDateLyricsAlwaysOnDisplay) self.minimumScaleFactor = kDateLyricsAODSmallest; // like the preview in settings
         // the scrolling overlay is created after an incoming transition. keep
         // the stock label clipped in the meantime so marquee mode never exposes
         // uikit's temporary trailing ellipsis.
-        self.lineBreakMode = (anchorAODTail || DateLyricsMarqueeAvailable())
+        self.lineBreakMode = DateLyricsMarqueeAvailable()
             ? NSLineBreakByClipping
             : NSLineBreakByTruncatingTail;
         self.clipsToBounds = YES;
@@ -6884,22 +8187,12 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         NSString *lastText = objc_getAssociatedObject(self, kDateLyricsLastRenderedTextKey);
         contentChanged = lastText == nil || ![lastText isEqualToString:displayText];
     }
-    contentChanged = contentChanged || sizingChanged || styleNeedsApply;
+    // a line that is sung twice looks the same but still has to change.
+    contentChanged = contentChanged || lineChanged || sizingChanged || styleChanged;
 
     // coalesce line changes during an active transition; completion renders the
     // newest payload once. keep bookkeeping on the visible line until then,
     // so stale updates and rapid seeks cannot create overlapping transitions.
-    DateLyricsDebugLog(@"APPLY split=%d wordTimed=%d started=%d finished=%d w=%.1f frame=%.1f contentChg=%d lineChg=%d reverse=%d trans=%d loc=%@ len=%@ id=%@ prevId=%@ text='%@' prev='%@'",
-                       [renderPayload[@"splitApplied"] boolValue],
-                       [renderPayload[@"wordTimed"] boolValue],
-                       renderPayload[@"started"] ? [renderPayload[@"started"] boolValue] : YES,
-                       [renderPayload[@"finished"] boolValue],
-                       CGRectGetWidth(self.bounds),
-                       CGRectGetWidth(self.frame),
-                       contentChanged, lineChanged, reverseDirection, isTransitioning,
-                       renderPayload[@"loc"] ?: @"-", renderPayload[@"len"] ?: @"-",
-                       currentLineId ?: @"-", previousLineId ?: @"-",
-                       displayText, previousDisplayText ?: @"-");
 
     // same-line syllable changes are safe: the outgoing line is now a static
     // sibling snapshot, while this label is the live incoming line. applying
@@ -6930,18 +8223,21 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         }
 
         if (lineChanged && continuingHandoffDeadline <= CACurrentMediaTime()) {
+            if (leavingDate) {
+                objc_setAssociatedObject(self, kDateLyricsLeavingDateKey, leavingDate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                previousDisplayText = currentLabelText;
+            }
             CGFloat marqueeOverflow = willMarquee ? _marqueeTextWidth - _marqueeContainerWidth : 0.0;
             DateLyricsAnimateLabelTransition(self, previousDisplayText ?: @"", displayText, attrDisplayText, reverseDirection,
                                              willMarquee, marqueeOverflow, renderPayload, currentLineId);
             layoutNeeded = YES;
         } else {
-            layoutNeeded = lineChanged || sizingChanged || styleNeedsApply;
+            layoutNeeded = lineChanged || sizingChanged || styleChanged;
             DateLyricsApplyLabelContent(self, displayText, attrDisplayText, layoutNeeded);
         }
     }
     DateLyricsRefreshMarqueeContent(self);
-    BOOL heldAODTail = DateLyricsAODTailMatchesCurrentLine() && !gDateLyricsSplitLongLines &&
-        gDateLyricsMarqueeEnabled && (gDateLyricsAlwaysOnDisplay || displayMorph) && DateLyricsHoldAODTail(self);
+    BOOL heldAODLine = gDateLyricsAlwaysOnDisplay && !isBreak && DateLyricsHoldAODLine(self);
 
     // marquee scrolling: start when text overflows and split isn't handling it;
     // restart only on a new line so syllable highlights mid-line don't stutter-restart the scroll.
@@ -6950,7 +8246,7 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
     UIView *marqueeContainer = objc_getAssociatedObject(self, kDateLyricsMarqueeContainerKey);
     BOOL marqueeViewportChanged = marqueeContainer &&
         fabs(CGRectGetWidth(marqueeContainer.bounds) - latchedWidth) >= 0.5;
-    if (marqueeViewportChanged) {
+    if (marqueeViewportChanged && !heldAODLine) {
         DateLyricsStopMarquee(self);
     }
 
@@ -6964,26 +8260,21 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
         BOOL marqueeNeedsResync = [objc_getAssociatedObject(self, kDateLyricsMarqueeAnchorGenerationKey) unsignedIntegerValue] != gDateLyricsAnchorGeneration;
         if (!alreadyMarqueeingThisLine || marqueeNeedsResync) {
             CGFloat overflow = _marqueeTextWidth - _marqueeContainerWidth;
-            BOOL didRebuild = NO;
-            if (DateLyricsStartMarquee(self, overflow, renderPayload, &didRebuild)) {
+            if (DateLyricsStartMarquee(self, overflow, renderPayload)) {
                 objc_setAssociatedObject(self, kDateLyricsMarqueeLineIdKey, currentLineId, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 objc_setAssociatedObject(self, kDateLyricsMarqueeAnchorGenerationKey, @(gDateLyricsAnchorGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                // log only for genuine rebuilds; reuse/paused-hold returns above.
-                if (didRebuild) {
-                    DateLyricsDebugLog(@"MARQUEE start viewport=%.1f text=%.1f line=%@",
-                                       _marqueeContainerWidth, _marqueeTextWidth,
-                                       currentLineId ?: @"-");
-                }
             }
         }
-    } else if (!heldAODTail && !_textOverflows && objc_getAssociatedObject(self, kDateLyricsMarqueeContainerKey)) {
+    } else if (!heldAODLine && !_textOverflows && objc_getAssociatedObject(self, kDateLyricsMarqueeContainerKey)) {
         DateLyricsStopMarquee(self);
     }
 
     UILabel *progressTarget = objc_getAssociatedObject(self, kDateLyricsMarqueeContentLabelKey);
     if (![progressTarget isKindOfClass:UILabel.class]) progressTarget = self;
+    if (isBreak) DateLyricsShowBreakPicture(self, renderPayload, configuredFont, DateLyricsBaseTextColorForLabel(self));
+    else DateLyricsRemoveBreakPicture(self);
     DateLyricsUpdateProgressOverlay(self, progressTarget, renderPayload, lyric, configuredFont,
-                                    DateLyricsBaseTextColorForLabel(self), progressiveActive);
+                                    DateLyricsBaseTextColorForLabel(self), progressiveActive && !isBreak);
 
     objc_setAssociatedObject(self, kDateLyricsRenderCacheKey, @{
         @"generation": @(gDateLyricsRenderGeneration),
@@ -7012,6 +8303,28 @@ static void DateLyricsSetCoverSheetVisible(BOOL visible, NSString *reason) {
 %end
 
 
+// looks up the current song once more, after a service setting changed or the signal came back.
+// waits a moment, because dragging the services around sends one change after another.
+static void DateLyricsSearchAgainSoon(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static NSUInteger newest;
+        NSUInteger generation = ++newest;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+            if (generation != newest || !gDateLyricsEnabled) return;
+            dispatch_async(gLyricsQueue, ^{
+                for (NSNumber *track in [gMusixmatchPendingTaskIDs.allKeys copy]) DateLyricsCancelProviderLookup(track.integerValue);
+                [gMusixmatchFailureRetryAfter removeAllObjects];
+                gDateLyricsSelectedExternalTrack = 0;
+                gLastHandledStoreID = 0;
+                MRNowPlayingPlayerClient *client = gActivePlayerClient;
+                if (!client) return;
+                gDateLyricsSelectedStoreID = 0; // starts over with apple too, which then brings back the backup
+                DateLyricsProcessNowPlayingClient(client);
+            });
+            DateLyricsRequestNowPlayingInfo(); // springboard selects its song again; does nothing in music
+        });
+    });
+}
 
 static void DateLyricsReloadPrefs(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     void (^reloadBlock)(void) = ^{
@@ -7019,8 +8332,6 @@ static void DateLyricsReloadPrefs(CFNotificationCenterRef center, void *observer
         BOOL wasAODEnabled = gDateLyricsAODEnabled;
         BOOL wasMusixmatchEnabled = gDateLyricsMusixmatchEnabled;
         BOOL wasRelaxedMatching = gDateLyricsRelaxedMatching;
-        NSTimeInterval previousPauseTimeout = gDateLyricsPauseTimeout;
-        BOOL wasExternalAppsEnabled = gDateLyricsExternalAppsEnabled;
         CFPreferencesAppSynchronize((__bridge CFStringRef)@"com.shalamand3r.datelyrics");
 
         NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/jb/var/mobile/Library/Preferences/com.shalamand3r.datelyrics.plist"];
@@ -7030,38 +8341,23 @@ static void DateLyricsReloadPrefs(CFNotificationCenterRef center, void *observer
 
         auto getPrefBool = ^BOOL(NSString *key) { return DateLyricsBoolPreference(key, prefs); };
         auto getPrefInteger = ^NSInteger(NSString *key) { return DateLyricsIntegerPreference(key, prefs); };
-        auto getPrefDouble = ^double(NSString *key) { return DateLyricsDoublePreference(key, prefs); };
         auto getPrefString = ^NSString *(NSString *key) { return DateLyricsStringPreference(key, prefs); };
 
         gDateLyricsEnabled = getPrefBool(@"Enabled");
         gDateLyricsAODEnabled = getPrefBool(@"AODEnabled");
-        gDateLyricsAODRefreshRetry = getPrefBool(@"AODRefreshRetry");
         gDateLyricsForceLowercase = getPrefBool(@"ForceLowercase");
-        gDateLyricsWordHighlighting = getPrefBool(@"WordHighlighting");
-        gDateLyricsProgressiveFill = getPrefBool(@"ProgressiveFill");
         gDateLyricsUseCustomFont = getPrefBool(@"UseCustomFont");
         NSString *customFont = getPrefString(@"CustomFontName");
         gDateLyricsCustomFontName = [customFont isKindOfClass:NSString.class] ? customFont : nil;
-        gDateLyricsTransitionsEnabled = getPrefBool(@"TransitionsEnabled");
-
-        NSInteger transitionStyle = getPrefInteger(@"TransitionStyle");
-        if (transitionStyle < DateLyricsTransitionStyleFade || transitionStyle > DateLyricsTransitionStylePop) {
-            transitionStyle = DateLyricsTransitionStyleSlideUp;
-        }
-        gDateLyricsTransitionStyle = transitionStyle;
-        gDateLyricsTransitionDuration = MIN(MAX(getPrefDouble(@"TransitionDuration"), 0.0), 2.0);
-        if (!gDateLyricsTransitionsEnabled) DateLyricsClearEarlyLinePreview();
         gDateLyricsSplitLongLines = getPrefBool(@"SplitLongLines");
-        if (gDateLyricsSplitLongLines) {
-            gDateLyricsShowAdlibs = NO;
-        } else {
-            gDateLyricsShowAdlibs = getPrefBool(@"ShowAdlibs");
-        }
+        NSInteger adlibs = DateLyricsAdlibStylePreference(prefs);
+        gDateLyricsShowAdlibs = adlibs == DateLyricsAdlibsInLine;
+        gDateLyricsAdlibLines = adlibs == DateLyricsAdlibsSecondary;
+        if (DateLyricsUpdateBreaks(gDateLyricsCurrentScore)) gDateLyricsResolverCursor = -1;
 
-        gDateLyricsPauseTimeout = MIN(MAX(getPrefDouble(@"PauseTimeout"), 0.0), 60.0);
+        gDateLyricsBreakDots = getPrefBool(@"BreakDots");
+        gDateLyricsBreakStyle = getPrefInteger(@"BreakStyle");
         gDateLyricsRelaxedMatching = getPrefBool(@"RelaxedMatching");
-        gDateLyricsRequestTimeout = DateLyricsSanitizedRequestTimeout(@(getPrefDouble(@"LyricsRequestTimeout")));
-        gDateLyricsMarqueeEnabled = getPrefBool(@"MarqueeEnabled");
         gDateLyricsMusixmatchEnabled = getPrefBool(@"MusixmatchEnabled");
         gDateLyricsLRCLIBEnabled = getPrefBool(@"LRCLIBEnabled");
         gDateLyricsMegalobizEnabled = getPrefBool(@"MegalobizEnabled");
@@ -7070,10 +8366,11 @@ static void DateLyricsReloadPrefs(CFNotificationCenterRef center, void *observer
         NSArray *savedOrder = (__bridge_transfer NSArray *)CFPreferencesCopyAppValue(
             CFSTR("LyricsProviderOrder"), CFSTR("com.shalamand3r.datelyrics"));
         gDateLyricsProviderOrder = DateLyricsSanitizedProviderOrder(savedOrder);
-        gDateLyricsExternalAppsEnabled = getPrefBool(@"ExternalAppsEnabled");
-        gDateLyricsDebugLogging = getPrefBool(@"DebugLogging");
-        gDateLyricsNativeTransitionProbe = getPrefBool(@"NativeTransitionProbe");
-        if (gDateLyricsNativeTransitionProbe) { gDateLyricsEnabled = NO; }
+        static NSArray *searchSettings;
+        NSArray *previousSearchSettings = searchSettings;
+        searchSettings = @[gDateLyricsProviderOrder ?: @[], @(gDateLyricsLRCLIBEnabled), @(gDateLyricsMegalobizEnabled), @(gDateLyricsNetEaseEnabled),
+            @(gDateLyricsQQMusicEnabled), getPrefString(@"MusixmatchUserToken") ?: @""];
+        if (previousSearchSettings && ![previousSearchSettings isEqualToArray:searchSettings]) DateLyricsSearchAgainSoon();
         gDateLyricsRenderGeneration++;
         gDateLyricsStyleGeneration++;
 
@@ -7105,26 +8402,16 @@ static void DateLyricsReloadPrefs(CFNotificationCenterRef center, void *observer
             });
         }
 
-        if (DateLyricsMusixmatchServiceEnabled() && gDateLyricsEnabled && gLyricsQueue &&
-            (wasMusixmatchEnabled != gDateLyricsMusixmatchEnabled ||
-             wasExternalAppsEnabled != gDateLyricsExternalAppsEnabled)) {
-            dispatch_async(gLyricsQueue, ^{
-                // revoking either opt-in cancels only its requests. otherwise a
-                // failed old callback could leave a reservation blocking re-enable.
-                for (NSNumber *track in [gMusixmatchPendingTaskIDs.allKeys copy]) {
-                    if (DateLyricsMusixmatchAllowedForTrack(track.integerValue)) continue;
-                    DateLyricsCancelProviderLookup(track.integerValue);
-                }
-                if (!gDateLyricsExternalAppsEnabled) gDateLyricsSelectedExternalTrack = 0;
-            });
-        }
-
         if (!DateLyricsIsSpringBoardHost() && gLyricsQueue) {
+            // these stopped the running search or ignored apple's answer, so the song starts over.
+            BOOL startOver = wasRelaxedMatching != gDateLyricsRelaxedMatching || (!wasMusixmatchEnabled && gDateLyricsMusixmatchEnabled) ||
+                (!wasEnabled && gDateLyricsEnabled);
             dispatch_async(gLyricsQueue, ^{
                 gLastHandledStoreID = 0;
-                if (gActivePlayerClient) {
-                    DateLyricsProcessNowPlayingClient(gActivePlayerClient);
-                }
+                MRNowPlayingPlayerClient *client = gActivePlayerClient;
+                if (!client) return;
+                if (startOver) gDateLyricsSelectedStoreID = 0;
+                DateLyricsProcessNowPlayingClient(client);
             });
         }
 
@@ -7133,7 +8420,7 @@ static void DateLyricsReloadPrefs(CFNotificationCenterRef center, void *observer
             // provider selection parses cached scores too: keep this rare
             // preferences path off springboard's main queue as well.
             dispatch_async(gLyricsQueue, ^{ DateLyricsPublishBestScore(publicationTrack); });
-            if ((!DateLyricsMusixmatchAllowedForTrack(publicationTrack) && [gDateLyricsCurrentScore.source hasPrefix:@"musixmatch"]) ||
+            if ((!gDateLyricsMusixmatchEnabled && [gDateLyricsCurrentScore.source hasPrefix:@"musixmatch"]) ||
                 !DateLyricsSourceAllowedForMatchMode(gDateLyricsCurrentScore.source, gDateLyricsRelaxedMatching)) {
                 gDateLyricsCurrentScore = nil;
                 gDateLyricsCurrentPayload = nil;
@@ -7146,29 +8433,24 @@ static void DateLyricsReloadPrefs(CFNotificationCenterRef center, void *observer
 
         if (DateLyricsIsSpringBoardHost()) {
             if (wasEnabled != gDateLyricsEnabled || wasMusixmatchEnabled != gDateLyricsMusixmatchEnabled ||
-                wasExternalAppsEnabled != gDateLyricsExternalAppsEnabled || wasRelaxedMatching != gDateLyricsRelaxedMatching)
+                wasRelaxedMatching != gDateLyricsRelaxedMatching)
                 DateLyricsInvalidateScoreLoad();
             if (wasAODEnabled != gDateLyricsAODEnabled) {
                 if (!gDateLyricsAODEnabled)
                     for (_UIAnimatingLabel *label in DateLyricsAttachedDateLabels()) DateLyricsCancelDisplayMorph(label);
                 DateLyricsRefreshDisplayState(gDateLyricsScreenIsOn);
             }
-            // preference changes can rearm the source, but only a timeout
-            // change adjusts its original expiry; aod/debug toggles do not.
-            if (gDateLyricsPauseHideDeadline > 0.0)
-                gDateLyricsPauseHideDeadline += gDateLyricsPauseTimeout - previousPauseTimeout;
             DateLyricsSuspendPauseHideTimer();
             DateLyricsScheduleTicker();
         }
-        if (DateLyricsIsSpringBoardHost() && ((!wasEnabled && gDateLyricsEnabled) ||
-            wasExternalAppsEnabled != gDateLyricsExternalAppsEnabled || wasRelaxedMatching != gDateLyricsRelaxedMatching)) {
+        BOOL searchesAgain = !wasMusixmatchEnabled && gDateLyricsMusixmatchEnabled;
+        if (searchesAgain && gLyricsQueue) dispatch_async(gLyricsQueue, ^{ gDateLyricsSelectedExternalTrack = 0; }); // the song that plays was not searched
+        if (DateLyricsIsSpringBoardHost() && ((!wasEnabled && gDateLyricsEnabled) || searchesAgain || wasRelaxedMatching != gDateLyricsRelaxedMatching)) {
             DateLyricsRequestNowPlayingInfo();
         }
         if (!gDateLyricsEnabled) {
-            if (DateLyricsIsSpringBoardHost()) {
-                gDateLyricsCurrentPayload = nil;
-                DateLyricsApplyCurrentLineToAllCoverSheets();
-            }
+            // nothing listens while switched off, so forget the song now.
+            if (DateLyricsIsSpringBoardHost()) DateLyricsClearNowPlaying();
         } else {
             if (DateLyricsIsSpringBoardHost()) {
                 DateLyricsApplyCurrentLineToAllCoverSheets();
@@ -7233,10 +8515,105 @@ static void DateLyricsClearCaches(CFNotificationCenterRef center, void *observer
 }
 
 
+static void DateLyricsScrubForget(void) {
+    gDateLyricsScrubbing = NO;
+    gDateLyricsScrubReal = nil;
+    gDateLyricsScrubSettleUntil = 0.0;
+    gDateLyricsScrubGeneration++;
+}
+
+// back to where ios says the song is. the caller redraws.
+static BOOL DateLyricsScrubRestore(void) {
+    NSDictionary *real = gDateLyricsScrubReal;
+    if (!real) return NO;
+    DateLyricsScrubForget();
+    if (![real[@"trackId"] isEqual:gDateLyricsLocalAnchor[@"trackId"]]) return NO;
+    NSMutableDictionary *next = [real mutableCopy];
+    next[@"seek"] = @YES;
+    gDateLyricsLocalAnchor = [next copy];
+    gDateLyricsAnchorGeneration++;
+    gDateLyricsResolverCursor = -1;
+    DateLyricsClearEarlyLinePreview();
+    DateLyricsCancelPauseHideTimer();
+    DateLyricsRequestNowPlayingInfo(); // what ios reported meanwhile
+    return YES;
+}
+
+static void DateLyricsScrubShow(double elapsed, double rate) {
+    NSMutableDictionary *next = [gDateLyricsLocalAnchor mutableCopy];
+    NSTimeInterval now = DateLyricsMonotonicTime();
+    // some apps always report a bit late. what was learned about that still counts after a drag.
+    double lead = rate > 0.0 && DateLyricsIsExternalTrack([next[@"trackId"] integerValue]) ? gDateLyricsExternalLead : 0.0;
+    [next addEntriesFromDictionary:@{ @"elapsed": @(elapsed + lead), @"raw": @(elapsed), @"rate": @(rate), @"seek": @YES,
+                                      @"atHostTime": @(now), @"slip": @0.0, @"slipAt": @(now), @"lagged": @(lead > 0.0),
+                                      @"sampleWall": @(NSDate.date.timeIntervalSince1970) }];
+    gDateLyricsLocalAnchor = [next copy];
+    gDateLyricsStagedAnchor = nil;
+    gDateLyricsAnchorGeneration++;
+    gDateLyricsResolverCursor = -1;
+    DateLyricsClearEarlyLinePreview();
+    DateLyricsScheduleTicker();
+}
+
+static void DateLyricsScrubReceived(uint64_t message) {
+    double elapsed = 0.0;
+    DateLyricsScrubPhase phase = DateLyricsScrubUnpack(message, &elapsed);
+    if (!gDateLyricsEnabled || !gDateLyricsLocalAnchor || !DateLyricsRenderingActive() || gDateLyricsAlwaysOnDisplay ||
+        phase == DateLyricsScrubPhaseNone || phase == DateLyricsScrubPhaseCancelled) {
+        if (DateLyricsScrubRestore()) DateLyricsScheduleTicker();
+        return;
+    }
+    NSTimeInterval wait;
+    if (phase == DateLyricsScrubPhaseMoved) {
+        if (gDateLyricsScrubbing && fabs([gDateLyricsLocalAnchor[@"elapsed"] doubleValue] - elapsed) < 0.001) return;
+        if (!gDateLyricsScrubReal) gDateLyricsScrubReal = gDateLyricsLocalAnchor;
+        gDateLyricsScrubbing = YES;
+        gDateLyricsScrubSettleUntil = 0.0;
+        // a paused song's lyric may already be hidden. dragging brings it back.
+        DateLyricsCancelPauseHideTimer();
+        DateLyricsScrubShow(elapsed, 0.0);
+        wait = 15.0; // the player is gone, or the finger rests. moving on starts again.
+    } else {
+        // a touch that did not drag anything.
+        if (!gDateLyricsScrubReal && fabs(elapsed - DateLyricsCurrentRenderElapsed()) < 1.0) return;
+        if (!gDateLyricsScrubReal) gDateLyricsScrubReal = gDateLyricsLocalAnchor;
+        // ios can be quicker than us and be there already.
+        double real = [gDateLyricsScrubReal[@"elapsed"] doubleValue] +
+            (DateLyricsMonotonicTime() - [gDateLyricsScrubReal[@"atHostTime"] doubleValue]) * [gDateLyricsScrubReal[@"rate"] doubleValue];
+        BOOL there = gDateLyricsScrubbing && fabs(real - elapsed) < 1.0 &&
+            [gDateLyricsScrubReal[@"sampleWall"] doubleValue] >= [gDateLyricsLocalAnchor[@"sampleWall"] doubleValue] - 0.05;
+        if (there) {
+            if (DateLyricsScrubRestore()) DateLyricsScheduleTicker();
+            return;
+        }
+        gDateLyricsScrubbing = NO;
+        wait = 2.5;
+        gDateLyricsScrubSettleUntil = DateLyricsMonotonicTime() + wait;
+        DateLyricsCancelPauseHideTimer();
+        DateLyricsScrubShow(elapsed, [gDateLyricsScrubReal[@"rate"] doubleValue]);
+    }
+    NSUInteger generation = ++gDateLyricsScrubGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation != gDateLyricsScrubGeneration || !gDateLyricsScrubReal) return;
+        if (gDateLyricsScrubbing) {
+            if (DateLyricsScrubRestore()) DateLyricsScheduleTicker();
+            return;
+        }
+        // ios never confirmed the new place. believe whatever it says now.
+        DateLyricsScrubForget();
+        NSMutableDictionary *open = [gDateLyricsLocalAnchor mutableCopy];
+        open[@"sampleWall"] = @0.0;
+        gDateLyricsLocalAnchor = [open copy];
+        DateLyricsRequestNowPlayingInfo();
+    });
+}
+
 static void DateLyricsClearNowPlaying(void) {
+    DateLyricsScrubForget();
     DateLyricsSelectExternalTrack(0, nil);
     DateLyricsInvalidateScoreLoad();
     gDateLyricsLocalAnchor = nil;
+    gDateLyricsStagedAnchor = nil;
     gDateLyricsCurrentScore = nil;
     gDateLyricsCurrentPayload = nil;
     gDateLyricsResolverCursor = -1;
@@ -7251,6 +8628,23 @@ static void DateLyricsClearNowPlaying(void) {
 }
 
 
+// the last sample that ios had held back, see below. it is read again on every wake.
+static NSTimeInterval gDateLyricsHeldSampleWall, gDateLyricsHeldSampleRaw;
+
+// the app that plays right now. nil until ios has said so.
+static NSString *gDateLyricsPlayingApp;
+
+// asked for every sample of a song, so remember the answer.
+static BOOL DateLyricsHasAppleLyrics(NSInteger storeID) {
+    static NSInteger asked;
+    static BOOL saved;
+    if (asked != storeID) {
+        asked = storeID;
+        saved = [[NSFileManager defaultManager] fileExistsAtPath:DateLyricsAppleScorePath(storeID)];
+    }
+    return saved;
+}
+
 static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
     if (info.count == 0) { DateLyricsClearNowPlaying(); return; }
 
@@ -7258,12 +8652,16 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
     NSNumber *storeIdNum = info[@"kMRMediaRemoteNowPlayingInfoiTunesStoreIdentifier"];
     BOOL hasStoreID = [storeIdNum isKindOfClass:NSNumber.class] && isfinite(storeIdNum.doubleValue) &&
         storeIdNum.doubleValue > 0 && storeIdNum.doubleValue < kDateLyricsExternalTrackBase;
-    NSInteger trackId = hasStoreID ? storeIdNum.integerValue
-        : (gDateLyricsExternalAppsEnabled ? DateLyricsExternalTrackID(info) : 0);
+    // other players can play apple music too. music is not running then, so only lyrics it saved before help.
+    BOOL otherPlayer = gDateLyricsPlayingApp.length > 0 && ![gDateLyricsPlayingApp hasPrefix:@"com.apple."];
+    NSInteger trackId = hasStoreID && (!otherPlayer || DateLyricsHasAppleLyrics(storeIdNum.integerValue)) ? storeIdNum.integerValue : DateLyricsExternalTrackID(info);
     if (trackId <= 0) { DateLyricsClearNowPlaying(); return; }
 
     NSNumber *elapsedNum = info[@"kMRMediaRemoteNowPlayingInfoElapsedTime"];
     NSInteger previousTrackID = [gDateLyricsLocalAnchor[@"trackId"] integerValue];
+    if (trackId != previousTrackID) {
+        dispatch_async(gLyricsQueue, ^{ [gMusixmatchFailureRetryAfter removeAllObjects]; });
+    }
     if (![elapsedNum isKindOfClass:NSNumber.class] || !isfinite(elapsedNum.doubleValue)) {
         if (trackId != previousTrackID) DateLyricsClearNowPlaying();
         return;
@@ -7289,13 +8687,32 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
     DateLyricsSelectExternalTrack(DateLyricsIsExternalTrack(trackId) ? trackId : 0, info);
     NSTimeInterval sampleWall = [sampledAt isKindOfClass:NSDate.class] ? sampledAt.timeIntervalSince1970 : 0.0;
     NSTimeInterval previousSampleWall = [gDateLyricsLocalAnchor[@"sampleWall"] doubleValue];
+    if (gDateLyricsScrubReal) {
+        if (trackId != previousTrackID) DateLyricsScrubForget();
+        else {
+            NSTimeInterval now = DateLyricsMonotonicTime();
+            BOOL settling = !gDateLyricsScrubbing && now < gDateLyricsScrubSettleUntil;
+            BOOL arrived = fabs(elapsedNum.doubleValue + (now - atHostTime) * rate - DateLyricsCurrentRenderElapsed()) < 1.0 &&
+                (sampleWall <= 0.0 || sampleWall >= previousSampleWall - 0.05);
+            if (gDateLyricsScrubbing || (settling && !arrived)) {
+                // still the old place. remember it in case the finger lets go of the whole thing.
+                NSMutableDictionary *real = [gDateLyricsScrubReal mutableCopy];
+                double lead = rate > 0.0 && [real[@"lagged"] boolValue] ? gDateLyricsExternalLead : 0.0;
+                [real addEntriesFromDictionary:@{ @"elapsed": @(elapsedNum.doubleValue + lead), @"raw": elapsedNum, @"rate": @(rate), @"atHostTime": @(atHostTime),
+                                                  @"sampleWall": @(sampleWall), @"slip": @0.0, @"slipAt": @(now) }];
+                gDateLyricsScrubReal = [real copy];
+                return;
+            }
+            DateLyricsScrubForget();
+        }
+    }
+    // a stamp from the future means that the iphone's clock was set back since.
     if (trackId == previousTrackID && sampleWall > 0.0 && previousSampleWall > 0.0 &&
-        sampleWall < previousSampleWall - 0.05) {
-        DateLyricsDebugLog(@"[CLOCK] event=ignore-stale track=%ld timestampBackwards=%.3f raw=%.3f rate=%.2f",
-            (long)trackId, previousSampleWall - sampleWall, elapsedNum.doubleValue, rate);
+        sampleWall < previousSampleWall - 0.05 && previousSampleWall <= NSDate.date.timeIntervalSince1970 + 0.05) {
         return;
     }
 
+    DateLyricsReleaseClockLead();
     NSTimeInterval visualBefore = DateLyricsCurrentRenderElapsed();
     NSTimeInterval anchorElapsed = elapsedNum.doubleValue;
 
@@ -7303,22 +8720,32 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
     NSTimeInterval rawElapsed = anchorElapsed;
     NSTimeInterval appliedSlip = 0.0;
     NSTimeInterval expected = anchorElapsed;
+    NSTimeInterval lead = 0.0;       // how far our clock runs ahead of the app's own numbers
+    NSTimeInterval deviation = 0.0;  // how far those numbers moved away from a steady clock
     float previousRate = [gDateLyricsLocalAnchor[@"rate"] floatValue];
 
     if (gDateLyricsLocalAnchor && trackId == [gDateLyricsLocalAnchor[@"trackId"] integerValue]) {
         NSTimeInterval previousElapsed = [gDateLyricsLocalAnchor[@"elapsed"] doubleValue];
         NSTimeInterval previousHost = [gDateLyricsLocalAnchor[@"atHostTime"] doubleValue];
+        NSNumber *savedRaw = gDateLyricsLocalAnchor[@"raw"];
+        NSTimeInterval previousRaw = savedRaw ? savedRaw.doubleValue : previousElapsed;
+        lead = previousElapsed - previousRaw;
 
-        // dedupe check
+        // dedupe check. compare what the app reported, not our own clock, which may run ahead.
         // a playing sample is only a duplicate if it is the same sample; the same
         // elapsed value at a later timestamp is new (repeat/restart at 0:00).
-        BOOL sameSample = rate <= 0.0f || sampleWall <= 0.0 || previousSampleWall <= 0.0 ||
-                          fabs(sampleWall - previousSampleWall) < 0.002;
+        // without timestamps (some external apps) fall back to arrival time.
+        BOOL haveStamps = sampleWall > 0.0 && previousSampleWall > 0.0;
+        BOOL sameSample = rate <= 0.0f ||
+                          (haveStamps ? fabs(sampleWall - previousSampleWall) < 0.002
+                                      : (atHostTime - previousHost) < 0.25);
         if (sameSample &&
-            fabs(anchorElapsed - previousElapsed) < 0.01 &&
+            fabs(rawElapsed - previousRaw) < 0.01 &&
             fabs(rate - previousRate) < 0.01) {
             return;
         }
+        if (haveStamps && fabs(sampleWall - gDateLyricsHeldSampleWall) < 0.002 &&
+            fabs(rawElapsed - gDateLyricsHeldSampleRaw) < 0.01 && fabs(rate - previousRate) < 0.01) return;
 
         // while paused, later anchors differ from ours only by the boundary nudge.
         // without this the next repeat anchor snaps the playhead back.
@@ -7329,50 +8756,63 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
         }
 
         expected = previousElapsed + ((atHostTime - previousHost) * previousRate);
-        isSeek = fabs(anchorElapsed - expected) > 0.35;
+        deviation = rawElapsed + lead - expected;
+        // when an app reports twice within half a second, ios sends the second report half a second
+        // later and stamps it with that time, so its position is already old. our clock is right.
+        if (DateLyricsIsExternalTrack(trackId) && haveStamps && rate > 0.0f && fabs(rate - previousRate) < 0.01 &&
+            sampleWall - previousSampleWall >= 0.45 && sampleWall - previousSampleWall <= 1.1 &&
+            deviation <= -0.15 && deviation >= -0.6 && !gDateLyricsStagedAnchor) {
+            gDateLyricsHeldSampleWall = sampleWall; gDateLyricsHeldSampleRaw = rawElapsed;
+            return;
+        }
+        // on a resume the app may correct its lag at once, which is no seek. our clock already includes it.
+        BOOL lagResumes = [gDateLyricsLocalAnchor[@"lagged"] boolValue] && previousRate <= 0.0f && rate > 0.0f;
+        isSeek = fabs(lagResumes ? rawElapsed - expected : deviation) > 0.35;
         BOOL normalPause = previousRate > 0.0f && rate <= 0.0f && !isSeek;
 
         BOOL atTransportBoundary = ((previousRate <= 0.0f) != (rate <= 0.0f));
         if (!isSeek && visualBefore >= 0.0) {
             NSTimeInterval candidate = anchorElapsed + (sampleAge * rate);
             NSTimeInterval rawSlip = visualBefore - candidate;
-            NSTimeInterval limit = atTransportBoundary ? 0.30 : 0.15;
+            // the lead only exists to avoid a backward jump, and is given back while playing.
+            NSTimeInterval limit = atTransportBoundary ? 0.30 : MAX(0.15, [gDateLyricsLocalAnchor[@"slip"] doubleValue]);
             appliedSlip = MAX(0.0, MIN(rawSlip, limit));
             anchorElapsed += appliedSlip;
         }
 
         if (normalPause) {
             DateLyricsFreezeAllMarquees();
-            DateLyricsDebugLog(@"[PAUSE] marquee freeze raw=%.3f expected=%.3f correction=%.3f",
-                               anchorElapsed, expected, anchorElapsed - expected);
         }
     }
 
     BOOL rateUnchanged = fabs(rate - previousRate) < 0.01;
     BOOL hadAnchorForThisTrack = gDateLyricsLocalAnchor && trackId == [gDateLyricsLocalAnchor[@"trackId"] integerValue];
-    BOOL scoreReadyForThisTrack = gDateLyricsCurrentScore && gDateLyricsCurrentScore.trackId == trackId;
-    if (hadAnchorForThisTrack && scoreReadyForThisTrack && !isSeek && rateUnchanged && fabs(anchorElapsed - expected) < 0.05) {
+    BOOL keepsLag = hadAnchorForThisTrack && rate > 0.0f && [gDateLyricsLocalAnchor[@"lagged"] boolValue];
+    if (hadAnchorForThisTrack && !isSeek && rateUnchanged && fabs(keepsLag ? deviation : anchorElapsed - expected) < 0.05) {
         // nothing to learn. refresh athosttime silently; do not bump the generation.
+        if (keepsLag) { anchorElapsed = rawElapsed + lead; appliedSlip = [gDateLyricsLocalAnchor[@"slip"] doubleValue]; }
         gDateLyricsLocalAnchor = @{ @"trackId": @(trackId), @"elapsed": @(anchorElapsed),
-                                    @"rate": @(rate), @"seek": @NO, @"atHostTime": @(atHostTime), @"sampleWall": @(sampleWall) };
-        DateLyricsDebugLog(@"[CLOCK] event=anchor-noop track=%ld anchor=%.3f rate=%.2f slip=%.3f sampleAge=%.3f",
-                           (long)trackId, anchorElapsed, rate, appliedSlip, sampleAge);
+                                    @"rate": @(rate), @"seek": @NO, @"atHostTime": @(atHostTime), @"sampleWall": @(sampleWall),
+                                    @"lagged": gDateLyricsLocalAnchor[@"lagged"] ?: @NO, @"raw": @(rawElapsed),
+                                    @"slip": @(appliedSlip), @"slipAt": @(DateLyricsMonotonicTime()) };
         return;
     }
 
     if (isSeek) {
+        if (gDateLyricsStagedAnchor && atHostTime - [gDateLyricsStagedAnchor[@"hostTime"] doubleValue] > 2.0) {
+            gDateLyricsStagedAnchor = nil; // stale staging from an earlier seek
+        }
         if (!gDateLyricsStagedAnchor || [gDateLyricsStagedAnchor[@"trackId"] integerValue] != trackId) {
             gDateLyricsStagedAnchor = @{
                 @"trackId": @(trackId),
                 @"elapsed": @(anchorElapsed),
                 @"rate": @(rate),
-                @"hostTime": @(atHostTime)
+                @"hostTime": @(atHostTime),
+                @"count": @1
             };
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                 DateLyricsRequestNowPlayingInfo();
             });
-            DateLyricsDebugLog(@"[CLOCK] event=seek_stage track=%ld anchor=%.3f rate=%.2f",
-                               (long)trackId, anchorElapsed, rate);
             return;
         } else {
             NSTimeInterval stagedElapsed = [gDateLyricsStagedAnchor[@"elapsed"] doubleValue];
@@ -7380,8 +8820,9 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
             NSTimeInterval timeDiff = atHostTime - stagedHost;
             NSTimeInterval projectedStaged = stagedElapsed + (timeDiff * rate);
 
-            if (fabs(anchorElapsed - projectedStaged) < 0.10) {
-                DateLyricsDebugLog(@"[CLOCK] event=seek_confirm track=%ld anchor=%.3f", (long)trackId, anchorElapsed);
+            NSInteger stageCount = [gDateLyricsStagedAnchor[@"count"] integerValue];
+            // after a few restages (scrubbing) stop waiting and take the latest sample.
+            if (fabs(anchorElapsed - projectedStaged) < 0.10 || stageCount >= 4) {
                 gDateLyricsStagedAnchor = nil;
                 DateLyricsClearAllFrozenMarquees();
                 // scrubbing while paused is activity.  the hide timer deliberately ignores
@@ -7394,9 +8835,12 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
                     @"trackId": @(trackId),
                     @"elapsed": @(anchorElapsed),
                     @"rate": @(rate),
-                    @"hostTime": @(atHostTime)
+                    @"hostTime": @(atHostTime),
+                    @"count": @(stageCount + 1)
                 };
-                DateLyricsDebugLog(@"[CLOCK] event=seek_restage track=%ld anchor=%.3f", (long)trackId, anchorElapsed);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    DateLyricsRequestNowPlayingInfo();
+                });
                 return;
             }
         }
@@ -7404,34 +8848,34 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
         gDateLyricsStagedAnchor = nil;
     }
 
-    NSString *event =
-        isSeek ? @"seek" :
-        (previousRate > 0.0f && rate <= 0.0f) ? @"pause" :
-        (previousRate <= 0.0f && rate > 0.0f) ? @"resume" :
-        @"anchor";
-
-    DateLyricsDebugLog(
-        @"[CLOCK] event=%@ gen=%lu track=%ld oldRate=%.2f newRate=%.2f "
-         "raw=%.3f anchor=%.3f slip=%.3f expected=%.3f visualBefore=%.3f lastResolved=%.3f "
-         "correction=%.3f sampleAge=%.3f seek=%d line=%@ focus=%@/%@",
-        event,
-        (unsigned long)gDateLyricsAnchorGeneration + 1,
-        (long)trackId,
-        previousRate,
-        rate,
-        rawElapsed,
-        anchorElapsed,
-        appliedSlip,
-        expected,
-        visualBefore,
-        gDateLyricsLastResolvedElapsed,
-        anchorElapsed - expected,
-        sampleAge,
-        isSeek,
-        gDateLyricsCurrentPayload[@"lineId"] ?: @"-",
-        gDateLyricsCurrentPayload[@"focusLoc"] ?: @"-",
-        gDateLyricsCurrentPayload[@"focusLen"] ?: @"-"
-    );
+    BOOL laggedAnchor = NO;
+    if (DateLyricsIsExternalTrack(trackId)) {
+        BOOL prevLagged = hadAnchorForThisTrack && [gDateLyricsLocalAnchor[@"lagged"] boolValue];
+        // the song does not move while paused, so any jump between the pause sample and
+        // the resume sample is the app's reporting lag. the resume sample is the accurate one.
+        // a song that merely starts late was never playing before, so it teaches nothing.
+        if (prevLagged && previousRate <= 0.0f && rate > 0.0f && !isSeek &&
+            gDateLyricsLocalAnchor[@"raw"] && sampleAge < 0.1) {
+            NSTimeInterval jump = rawElapsed - [gDateLyricsLocalAnchor[@"raw"] doubleValue];
+            // an exact app shows no jump, which has to unlearn a lag as well.
+            if (jump > -0.05 && jump < 0.5) {
+                jump = jump > 0.03 ? jump : 0.0;
+                NSTimeInterval blended = gDateLyricsExternalLead > 0.0
+                    ? gDateLyricsExternalLead + 0.5 * (jump - gDateLyricsExternalLead) : jump;
+                gDateLyricsExternalLead = blended < 0.02 ? 0.0 : MIN(blended, 0.35);
+            }
+        }
+        if (rate > 0.0f && (isSeek || !hadAnchorForThisTrack || previousRate > 0.0f)) {
+            // every playing sample from the app carries the same lag, including the
+            // duplicate that follows a start/seek; replace the slip-based anchor outright
+            // (visual continuity holds because the previous anchor already had the lead).
+            anchorElapsed = rawElapsed + gDateLyricsExternalLead;
+            appliedSlip = 0.0;
+            laggedAnchor = YES;
+        } else {
+            laggedAnchor = prevLagged && !isSeek;
+        }
+    }
 
     gDateLyricsLocalAnchor = @{
         @"trackId": @(trackId),
@@ -7440,6 +8884,10 @@ static void DateLyricsAdoptNowPlayingInfo(NSDictionary *info) {
         @"seek": @(isSeek),
         @"atHostTime": @(atHostTime),
         @"sampleWall": @(sampleWall),
+        @"lagged": @(laggedAnchor),
+        @"raw": @(rawElapsed),
+        @"slip": @(appliedSlip),
+        @"slipAt": @(DateLyricsMonotonicTime()),
     };
     // a tiny pause correction is intentionally invisible to the render layer;
     // incrementing this generation would rebuild the marquee at the stale raw
@@ -7489,12 +8937,13 @@ static void DateLyricsRequestScoreLoad(void) {
                     trackID != [gDateLyricsLocalAnchor[@"trackId"] integerValue]) return;
                 DateLyricsScore *newScore = score;
                 if (!DateLyricsSourceAllowedForMatchMode(newScore.source, gDateLyricsRelaxedMatching) || newScore.trackId != trackID ||
-                    ([newScore.source hasPrefix:@"musixmatch"] && !DateLyricsMusixmatchAllowedForTrack(trackID))) newScore = nil;
+                    ([newScore.source hasPrefix:@"musixmatch"] && !gDateLyricsMusixmatchEnabled)) newScore = nil;
                 if (newScore && gDateLyricsCurrentScore.trackId == trackID &&
                     newScore.revision && [newScore.revision isEqual:gDateLyricsCurrentScore.revision] &&
                     [newScore.source isEqual:gDateLyricsCurrentScore.source]) return;
                 BOOL hadScore = gDateLyricsCurrentScore != nil || gDateLyricsCurrentPayload != nil;
                 if (!newScore && !hadScore) return;
+                DateLyricsUpdateBreaks(newScore);
                 gDateLyricsCurrentScore = newScore;
                 ++gDateLyricsScoreGeneration;
                 gDateLyricsResolverCursor = -1;
@@ -7503,8 +8952,6 @@ static void DateLyricsRequestScoreLoad(void) {
                 gDateLyricsLastResolvedElapsed = -1.0;
                 ++gDateLyricsRenderGeneration;
                 if (!newScore) gDateLyricsCurrentPayload = nil;
-                DateLyricsDebugLog(@"[SB:SCORE] loaded track=%ld lines=%lu valid=%d generation=%lu", (long)trackID,
-                    (unsigned long)newScore.lines.count, newScore != nil, (unsigned long)generation);
                 DateLyricsScheduleTicker();
                 if (!newScore) DateLyricsApplyCurrentLineToAllCoverSheets();
             });
@@ -7530,7 +8977,22 @@ static void DateLyricsHandleScoreChanged(CFNotificationCenterRef center, void *o
 - (BOOL)enableAlwaysOn;
 @end
 
+@interface BLSBacklight : NSObject
++ (instancetype)sharedBacklight;
+- (BOOL)isAlwaysOnEnabled;
+@end
+
+// springboard asks for always-on at every lock, whether or not it can happen. low power
+// mode, focuses, heat and more each hold a block on it, and this is what ios goes by.
+static BOOL DateLyricsAODIsBlocked(void) {
+    Class cls = NSClassFromString(@"BLSBacklight");
+    if (![cls respondsToSelector:@selector(sharedBacklight)]) return NO;
+    BLSBacklight *backlight = [cls sharedBacklight];
+    return [backlight respondsToSelector:@selector(isAlwaysOnEnabled)] && !backlight.isAlwaysOnEnabled;
+}
+
 static BOOL DateLyricsSystemAODEnabled(void) {
+    if (DateLyricsAODIsBlocked()) return NO;
     Class cls = NSClassFromString(@"SBBacklightController");
     if ([cls respondsToSelector:@selector(sharedInstanceIfExists)]) {
         id controller = [cls sharedInstanceIfExists];
@@ -7560,9 +9022,9 @@ static void DateLyricsSetDisplayMode(BOOL awake, BOOL alwaysOn) {
     // resolving the new mode. the association guards stale completion callbacks.
     if (gDateLyricsScreenIsOn == awake && gDateLyricsAlwaysOnDisplay == alwaysOn &&
         !(suppressAOD && !wasSuppressed)) return;
-    DateLyricsDebugLog(@"[DISPLAY:POLICY] requestedAOD=%d systemAOD=%d tweakAOD=%d suppressed=%d", alwaysOn || suppressAOD, systemAODEnabled, gDateLyricsAODEnabled, suppressAOD);
+    if (gDateLyricsScrubbing) DateLyricsScrubRestore();
     ++gDateLyricsDisplayModeRequestGeneration;
-    DateLyricsUpdateAODTailMode(awake, alwaysOn);
+    if (!alwaysOn) DateLyricsLeaveAODFrame(awake);
     BOOL handoff = gDateLyricsAODEnabled && DateLyricsSystemAODEnabled() && awake && DateLyricsRenderingActive() && alwaysOn != gDateLyricsAlwaysOnDisplay;
     NSMutableArray<DateLyricsDisplayMorph *> *morphs = [NSMutableArray array];
     NSSet *labels = DateLyricsAttachedDateLabels();
@@ -7578,13 +9040,16 @@ static void DateLyricsSetDisplayMode(BOOL awake, BOOL alwaysOn) {
     }
     gDateLyricsScreenIsOn = awake;
     gDateLyricsAlwaysOnDisplay = alwaysOn;
-    DateLyricsDebugLog(@"[DISPLAY] awake=%d aod=%d", awake, alwaysOn);
+    if (awake && !alwaysOn) gDateLyricsCoverSheetSince = DateLyricsMonotonicTime();
+    if (!alwaysOn) { gDateLyricsFrameActive = NO; gDateLyricsFramePayload = nil; }
     DateLyricsCancelTicker();
+    DateLyricsUpdateMusic();
     if (!awake) {
         DateLyricsSuspendPauseHideTimer();
         DateLyricsClearEarlyLinePreview();
         if (suppressAOD) {
             for (_UIAnimatingLabel *label in labels) DateLyricsRestoreSystemDateLabel(label);
+            for (UIView *slot in gDateLyricsWidgetSlots.allObjects) DateLyricsRestoreWidgetSlot(slot, DateLyricsFindSiblingDateView(slot));
             // restore the native date snapshot only for real, enabled aod.
             // an aod-capable/spoofed device can briefly dim on its way to black
             // even with the system switch off; never request a cache then.
@@ -7596,14 +9061,16 @@ static void DateLyricsSetDisplayMode(BOOL awake, BOOL alwaysOn) {
     if (!DateLyricsRenderingActive()) return;
     // arm the window before resolving: locking immediately before a new line
     // can replace the captured glyphs during the very first mode update.
-    CFTimeInterval deadline = CACurrentMediaTime() + 0.85;
+    CFTimeInterval deadline = CACurrentMediaTime() + (alwaysOn ? gDateLyricsAODEntry : 0.85);
+    if (alwaysOn) DateLyricsBeginAODHandoff(morphs.count > 0);
     for (DateLyricsDisplayMorph *morph in morphs) {
         morph.deadline = deadline; morph.enteringAOD = alwaysOn;
         morph.trackID = [gDateLyricsLocalAnchor[@"trackId"] integerValue];
     }
     // resolve the advancing clock immediately. the snapshots only bridge its
     // appearance; they never hold back the current line or word resolution.
-    DateLyricsClearEarlyLinePreview();
+    // a line that is already in stays in always-on.
+    if (!alwaysOn) DateLyricsClearEarlyLinePreview();
     gDateLyricsLastResolvedElapsed = -1.0;
     gDateLyricsLastResolvedAnchorGeneration = NSUIntegerMax;
     gDateLyricsRenderGeneration++;
@@ -7620,7 +9087,6 @@ static void DateLyricsSetDisplayMode(BOOL awake, BOOL alwaysOn) {
 // darwin notification fallback if their controller lacks these getters.
 
 
-static NSTimeInterval gDateLyricsBacklightRampStarted = 0.0;
 static NSInteger gDateLyricsPendingBacklightState = -1;
 static NSUInteger gDateLyricsBacklightRampGeneration = 0;
 static void DateLyricsRefreshDisplayState(BOOL fallbackAwake) {
@@ -7682,8 +9148,6 @@ static void DateLyricsCommitDisplayBlank(void) {
     // brief fill/unfill. waiting for the dim snapshot makes the handoff late.
     if (state != 1 && state != 3 && state != 4) return;
     void (^change)(void) = ^{
-        DateLyricsDebugLog(@"[DISPLAY:RAMP] event=will state=%ld source=%ld", (long)state, (long)source);
-        gDateLyricsBacklightRampStarted = DateLyricsMonotonicTime();
         gDateLyricsPendingBacklightState = state;
         NSUInteger generation = ++gDateLyricsBacklightRampGeneration;
         DateLyricsBeginBacklightTransition(state);
@@ -7700,7 +9164,6 @@ static void DateLyricsCommitDisplayBlank(void) {
 - (void)backlightController:(id)controller didTransitionToBacklightState:(NSInteger)state source:(NSInteger)source {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gDateLyricsPendingBacklightState >= 0 && gDateLyricsPendingBacklightState != state) return;
-        DateLyricsDebugLog(@"[DISPLAY:RAMP] event=did state=%ld duration=%.3f", (long)state, gDateLyricsBacklightRampStarted > 0 ? DateLyricsMonotonicTime() - gDateLyricsBacklightRampStarted : -1.0);
         gDateLyricsPendingBacklightState = -1;
         ++gDateLyricsBacklightRampGeneration;
         DateLyricsRefreshDisplayState(gDateLyricsScreenIsOn);
@@ -7708,7 +9171,6 @@ static void DateLyricsCommitDisplayBlank(void) {
 }
 - (void)backlightController:(id)controller didAnimateBacklightToFactor:(float)factor source:(NSInteger)source {
     dispatch_async(dispatch_get_main_queue(), ^{
-        DateLyricsDebugLog(@"[DISPLAY:RAMP] event=animated factor=%.3f duration=%.3f", factor, gDateLyricsBacklightRampStarted > 0 ? DateLyricsMonotonicTime() - gDateLyricsBacklightRampStarted : -1.0);
         if (factor <= 0.0f) DateLyricsCommitDisplayBlank();
         else DateLyricsRefreshDisplayState(gDateLyricsScreenIsOn);
     });
@@ -7742,8 +9204,6 @@ static void DateLyricsObserveDisplayState(void) {
         CFPreferencesAppSynchronize(CFSTR("com.shalamand3r.datelyrics"));
         // refresh effective options after capability discovery on the first launch.
         gDateLyricsAODEnabled = supported && DateLyricsBoolPreference(@"AODEnabled", nil);
-        gDateLyricsAODRefreshRetry = supported && DateLyricsBoolPreference(@"AODRefreshRetry", nil);
-        DateLyricsDebugLog(@"[AOD:CAPABILITY] supported=%d", supported);
         Class cls = NSClassFromString(@"SBBacklightController");
         if ([cls respondsToSelector:@selector(sharedInstanceIfExists)]) {
             SBBacklightController *controller = [cls sharedInstanceIfExists];
@@ -7752,23 +9212,35 @@ static void DateLyricsObserveDisplayState(void) {
                 [controller addObserver:observer];
             }
         }
+        // in a pocket or face down ios switches the always-on panel off, and later on again,
+        // without telling the observer. springboard posts this after every finished change.
+        [NSNotificationCenter.defaultCenter addObserverForName:@"SBBlankScreenStateChangeNotification" object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+            DateLyricsRefreshDisplayState(gDateLyricsScreenIsOn);
+        }];
         DateLyricsRefreshDisplayState(gDateLyricsScreenIsOn);
     });
 }
 
-typedef void (*MRGetNowPlayingInfoFn)(dispatch_queue_t queue, void (^handler)(NSDictionary *info));
+// the plain call also sends the cover, 100 kb and more for every play, pause and seek.
+typedef void (*MRGetNowPlayingInfoFn)(void *origin, BOOL cover, dispatch_queue_t queue, void (^handler)(NSDictionary *info));
 typedef void (*MRRegisterForNotificationsFn)(dispatch_queue_t queue);
+static void (*gDateLyricsGetPlayingApp)(dispatch_queue_t queue, void (^handler)(CFStringRef app)) = NULL;
 
 static MRGetNowPlayingInfoFn gDateLyricsGetNowPlayingInfo = NULL;
+static void (*gDateLyricsGetInfoWithCover)(dispatch_queue_t queue, void (^handler)(NSDictionary *info)) = NULL;
+static void DateLyricsGetInfoWithCover(__unused void *origin, __unused BOOL cover, dispatch_queue_t queue, void (^handler)(NSDictionary *info)) {
+    gDateLyricsGetInfoWithCover(queue, handler);
+}
 static BOOL gDateLyricsNowPlayingFetchInFlight = NO;
 static BOOL gDateLyricsNowPlayingFetchPending = NO;
 
 static void DateLyricsRequestNowPlayingInfo(void) {
-    if (!gDateLyricsGetNowPlayingInfo) return;
+    if (!gDateLyricsGetNowPlayingInfo || !gDateLyricsEnabled) return;
     if (gDateLyricsNowPlayingFetchInFlight) { gDateLyricsNowPlayingFetchPending = YES; return; }
     gDateLyricsNowPlayingFetchInFlight = YES;
     gDateLyricsNowPlayingFetchPending = NO;
-    gDateLyricsGetNowPlayingInfo(dispatch_get_main_queue(), ^(NSDictionary *info) {
+    gDateLyricsGetNowPlayingInfo(NULL, NO, dispatch_get_main_queue(), ^(NSDictionary *info) {
         gDateLyricsNowPlayingFetchInFlight = NO;
         DateLyricsAdoptNowPlayingInfo(info);
         if (gDateLyricsNowPlayingFetchPending) {
@@ -7778,194 +9250,15 @@ static void DateLyricsRequestNowPlayingInfo(void) {
     });
 }
 
-
-static const void *kDateLyricsDiagnosticLayerTagKey = &kDateLyricsDiagnosticLayerTagKey;
-static NSUInteger gDateLyricsNativeEventID = 0;
-
-static void DateLyricsLogHierarchy(UIView *view, NSString *role) {
-    if (!view) return;
-    NSMutableString *hier = [NSMutableString string];
-    UIView *curr = view;
-    int depth = 0;
-    while (curr && depth < 10) {
-        [hier appendFormat:@"parent%d=%p class=%@\n", depth, curr, NSStringFromClass(curr.class)];
-        if ([curr isKindOfClass:NSClassFromString(@"CSProminentSubtitleDateView")]) break;
-        curr = curr.superview;
-        depth++;
-    }
-    DateLyricsDebugLog(@"[NATIVE:HIERARCHY] event=%lu mode=%@ role=%@ label=%p class=%@\n%@frame=%@ bounds=%@ alpha=%f hidden=%d",
-                       (unsigned long)gDateLyricsNativeEventID,
-                       DateLyricsFindMatchingWidgetSlotForDateView(DateLyricsFindAncestorDateView(view)) ? @"widget-hybrid" : @"stock",
-                       role, view, NSStringFromClass(view.class), hier,
-                       NSStringFromCGRect(view.frame), NSStringFromCGRect(view.bounds), view.alpha, view.hidden);
+static void DateLyricsReadPlayingApp(void) {
+    if (!gDateLyricsGetPlayingApp) return;
+    gDateLyricsGetPlayingApp(dispatch_get_main_queue(), ^(CFStringRef app) {
+        NSString *playing = [(__bridge NSString *)app copy];
+        if (playing == gDateLyricsPlayingApp || [playing isEqualToString:gDateLyricsPlayingApp]) return;
+        gDateLyricsPlayingApp = playing;
+        DateLyricsRequestNowPlayingInfo();
+    });
 }
-
-static void DateLyricsTagLayerTree(CALayer *layer, NSString *role, int depth) {
-    if (!layer || depth > 15) return;
-    objc_setAssociatedObject(layer, kDateLyricsDiagnosticLayerTagKey, role, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    for (CALayer *sub in layer.sublayers) {
-        DateLyricsTagLayerTree(sub, role, depth + 1);
-    }
-}
-
-static void DateLyricsProbeLogLayerStatePhase(CALayer *layer, NSString *phase, NSUInteger eventID) {
-    if (!layer) return;
-    CALayer *pres = layer.presentationLayer;
-    DateLyricsDebugLog(@"[NATIVE:STATE] phase=%@ event=%lu layer=%p model=(op=%.2f pos=%@ bounds=%@ transform=%@) pres=%@",
-                       phase, (unsigned long)eventID, layer, layer.opacity, NSStringFromCGPoint(layer.position),
-                       NSStringFromCGRect(layer.bounds), NSStringFromCGAffineTransform(layer.affineTransform), pres ? [NSString stringWithFormat:@"(op=%.2f pos=%@ bounds=%@ transform=%@)", pres.opacity, NSStringFromCGPoint(pres.position), NSStringFromCGRect(pres.bounds), NSStringFromCGAffineTransform(pres.affineTransform)] : @"nil");
-}
-
-static void DateLyricsProbeDispatchStateSamples(CALayer *layer, NSUInteger eventID, NSTimeInterval duration) {
-    if (!layer) return;
-    __weak CALayer *weakLayer = layer;
-    NSArray *delays = @[@0.0, @0.016, @0.050, @0.100, @0.250, @0.500, @(duration), @(duration + 0.050)];
-    for (NSNumber *d in delays) {
-        NSTimeInterval delay = d.doubleValue;
-        if (delay < 0) continue;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            CALayer *strongLayer = weakLayer;
-            if (strongLayer) {
-                DateLyricsProbeLogLayerStatePhase(strongLayer, [NSString stringWithFormat:@"%.0fms", delay * 1000.0], eventID);
-            }
-        });
-    }
-}
-
-static void DateLyricsDiagnosticInventoryMethods(void) {
-    NSArray *classesToInspect = @[@"_UIAnimatingLabel", @"CSProminentSubtitleDateView", @"CSProminentEmptyElementView"];
-    NSArray *keywords = @[@"anim", @"transition", @"text", @"label", @"date", @"update", @"content", @"appear", @"disappear"];
-
-    for (NSString *className in classesToInspect) {
-        Class cls = NSClassFromString(className);
-        if (!cls) continue;
-
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        if (!methods) continue;
-
-        for (unsigned int i = 0; i < methodCount; i++) {
-            SEL selector = method_getName(methods[i]);
-            NSString *selectorName = NSStringFromSelector(selector);
-            NSString *lowerName = [selectorName lowercaseString];
-
-            for (NSString *keyword in keywords) {
-                if ([lowerName containsString:keyword]) {
-                    DateLyricsDebugLog(@"[NATIVE:INVENTORY] class=%@ selector=%@", className, selectorName);
-                    break;
-                }
-            }
-        }
-        free(methods);
-    }
-}
-
-%group DateLyricsDiagnostics
-%hook CSProminentSubtitleDateView
-- (void)_updateLabel {
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe) {
-        gDateLyricsNativeEventID++;
-        NSUInteger eventID = gDateLyricsNativeEventID;
-        DateLyricsDebugLog(@"[NATIVE:ORIGIN] event=%lu origin=_updateLabel", (unsigned long)eventID);
-        _UIAnimatingLabel *label = DateLyricsFindAnimatingLabel(self);
-        DateLyricsProbeLogLayerStatePhase(label.layer, @"before", eventID);
-        %orig;
-        DateLyricsProbeLogLayerStatePhase(label.layer, @"after", eventID);
-        DateLyricsProbeDispatchStateSamples(label.layer, eventID, 0.5);
-    } else {
-        %orig;
-    }
-}
-- (void)setDate:(id)date {
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe) {
-        gDateLyricsNativeEventID++;
-        NSUInteger eventID = gDateLyricsNativeEventID;
-        DateLyricsDebugLog(@"[NATIVE:ORIGIN] event=%lu origin=setDate:", (unsigned long)eventID);
-        _UIAnimatingLabel *label = DateLyricsFindAnimatingLabel(self);
-        DateLyricsProbeLogLayerStatePhase(label.layer, @"before", eventID);
-        %orig;
-        DateLyricsProbeLogLayerStatePhase(label.layer, @"after", eventID);
-        DateLyricsProbeDispatchStateSamples(label.layer, eventID, 0.5);
-    } else {
-        %orig;
-    }
-}
-- (void)didMoveToWindow {
-    %orig;
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe && self.window) {
-        _UIAnimatingLabel *label = DateLyricsFindAnimatingLabel(self);
-        DateLyricsLogHierarchy(label, @"date-label");
-        DateLyricsTagLayerTree(self.layer, @"date-view-tree", 0);
-    }
-}
-%end
-
-%hook _UIAnimatingLabel
-- (void)setText:(NSString *)text {
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe) {
-        NSString *oldText = self.text;
-        BOOL equal = [oldText isEqualToString:text];
-        DateLyricsDebugLog(@"[NATIVE:TEXT] event=%lu origin=setText: old=\"%@\" new=\"%@\" equal=%d UIViewAnimationsEnabled=%d",
-            (unsigned long)gDateLyricsNativeEventID, oldText ?: @"", text ?: @"", equal, [UIView areAnimationsEnabled]);
-        if (!equal) {
-            DateLyricsDebugLog(@"[NATIVE:STACK] event=%lu \n%@", (unsigned long)gDateLyricsNativeEventID, [[NSThread callStackSymbols] subarrayWithRange:NSMakeRange(0, MIN(10, [NSThread callStackSymbols].count))]);
-        }
-        %orig;
-    } else {
-        %orig;
-    }
-}
-- (void)setAttributedText:(NSAttributedString *)text {
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe) {
-        NSString *oldText = self.attributedText.string;
-        NSString *newText = text.string;
-        BOOL equal = [oldText isEqualToString:newText];
-        DateLyricsDebugLog(@"[NATIVE:TEXT] event=%lu origin=setAttributedText: old=\"%@\" new=\"%@\" equal=%d UIViewAnimationsEnabled=%d",
-            (unsigned long)gDateLyricsNativeEventID, oldText ?: @"", newText ?: @"", equal, [UIView areAnimationsEnabled]);
-        if (!equal) {
-            DateLyricsDebugLog(@"[NATIVE:STACK] event=%lu \n%@", (unsigned long)gDateLyricsNativeEventID, [[NSThread callStackSymbols] subarrayWithRange:NSMakeRange(0, MIN(10, [NSThread callStackSymbols].count))]);
-        }
-        %orig;
-    } else {
-        %orig;
-    }
-}
-%end
-
-%hook CALayer
-- (void)addAnimation:(CAAnimation *)anim forKey:(NSString *)key {
-    NSString *role = objc_getAssociatedObject(self, kDateLyricsDiagnosticLayerTagKey);
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe && role) {
-        DateLyricsDebugLog(@"[NATIVE:ANIM_ADD] event=%lu origin=unknown layer=%p role=%@ key=%@ class=%@ duration=%.3f",
-            (unsigned long)gDateLyricsNativeEventID, self, role, key, NSStringFromClass(anim.class), anim.duration);
-        if ([anim isKindOfClass:CATransition.class]) {
-            CATransition *t = (CATransition *)anim;
-            DateLyricsDebugLog(@"[NATIVE:ANIM_CATRANSITION] type=%@ subtype=%@ start=%.2f end=%.2f", t.type, t.subtype, t.startProgress, t.endProgress);
-        } else if ([anim isKindOfClass:CABasicAnimation.class]) {
-            CABasicAnimation *b = (CABasicAnimation *)anim;
-            DateLyricsDebugLog(@"[NATIVE:ANIM_CABASIC] keyPath=%@ from=%@ to=%@ by=%@", b.keyPath, b.fromValue, b.toValue, b.byValue);
-        }
-        DateLyricsDebugLog(@"[NATIVE:STACK] \n%@", [[NSThread callStackSymbols] subarrayWithRange:NSMakeRange(0, MIN(10, [NSThread callStackSymbols].count))]);
-        DateLyricsProbeDispatchStateSamples(self, gDateLyricsNativeEventID, anim.duration);
-    }
-    %orig;
-}
-- (void)removeAnimationForKey:(NSString *)key {
-    NSString *role = objc_getAssociatedObject(self, kDateLyricsDiagnosticLayerTagKey);
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe && role) {
-        DateLyricsDebugLog(@"[NATIVE:ANIM_REMOVE] event=%lu layer=%p role=%@ key=%@", (unsigned long)gDateLyricsNativeEventID, self, role, key);
-    }
-    %orig;
-}
-- (void)removeAllAnimations {
-    NSString *role = objc_getAssociatedObject(self, kDateLyricsDiagnosticLayerTagKey);
-    if (gDateLyricsDebugLogging && gDateLyricsNativeTransitionProbe && role) {
-        DateLyricsDebugLog(@"[NATIVE:ANIM_REMOVE_ALL] event=%lu layer=%p role=%@", (unsigned long)gDateLyricsNativeEventID, self, role);
-    }
-    %orig;
-}
-%end
-%end
 
 %ctor {
     static dispatch_once_t onceToken;
@@ -7996,6 +9289,9 @@ static void DateLyricsDiagnosticInventoryMethods(void) {
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, DateLyricsClearCaches, CFSTR("com.shalamand3r.datelyrics/ClearCaches"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 
     BOOL isSpringBoardHost = DateLyricsIsSpringBoardHost();
+    if (isSpringBoardHost || DateLyricsIsMusicHost())
+        [NSNotificationCenter.defaultCenter addObserverForName:@"com.shalamand3r.corelyrics/ConnectionReturned" object:nil queue:nil
+            usingBlock:^(__unused NSNotification *note) { DateLyricsSearchAgainSoon(); }];
 
     if (isSpringBoardHost) {
         dlopen("/System/Library/PrivateFrameworks/AppSupport.framework/AppSupport", RTLD_NOW);
@@ -8007,13 +9303,15 @@ static void DateLyricsDiagnosticInventoryMethods(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             void *mrHandle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
             if (mrHandle) {
-                MRGetNowPlayingInfoFn getInfo = (MRGetNowPlayingInfoFn)dlsym(mrHandle, "MRMediaRemoteGetNowPlayingInfo");
+                MRGetNowPlayingInfoFn getInfo = (MRGetNowPlayingInfoFn)dlsym(mrHandle, "MRMediaRemoteGetNowPlayingInfoWithOptionalArtwork");
+                *(void **)&gDateLyricsGetInfoWithCover = dlsym(mrHandle, "MRMediaRemoteGetNowPlayingInfo");
+                if (!getInfo && gDateLyricsGetInfoWithCover) getInfo = DateLyricsGetInfoWithCover;
                 MRRegisterForNotificationsFn regNotifs = (MRRegisterForNotificationsFn)dlsym(mrHandle, "MRMediaRemoteRegisterForNowPlayingNotifications");
                 if (getInfo && regNotifs) {
                     gDateLyricsGetNowPlayingInfo = getInfo;
+                    *(void **)&gDateLyricsGetPlayingApp = dlsym(mrHandle, "MRMediaRemoteGetNowPlayingApplicationDisplayID");
                     regNotifs(dispatch_get_main_queue());
                     void (^observeBlock)(NSNotification *) = ^(__unused NSNotification *note) {
-                        DateLyricsDebugLog(@"[MR] notification=%@", note.name);
                         DateLyricsRequestNowPlayingInfo();
                     };
                     [NSNotificationCenter.defaultCenter addObserverForName:@"kMRMediaRemoteNowPlayingInfoDidChangeNotification"
@@ -8021,20 +9319,32 @@ static void DateLyricsDiagnosticInventoryMethods(void) {
                     [NSNotificationCenter.defaultCenter addObserverForName:@"kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification"
                                                                     object:nil queue:NSOperationQueue.mainQueue usingBlock:observeBlock];
                     [NSNotificationCenter.defaultCenter addObserverForName:@"kMRMediaRemoteNowPlayingApplicationDidChangeNotification"
-                                                                    object:nil queue:NSOperationQueue.mainQueue usingBlock:observeBlock];
+                                                                    object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                        gDateLyricsExternalLead = 0.0; // learned from another app
+                        DateLyricsReadPlayingApp();
+                        observeBlock(note);
+                    }];
+                    DateLyricsReadPlayingApp();
                     DateLyricsRequestNowPlayingInfo();
                 }
             }
         });
 
+        DateLyricsTellMusicWanted(NO); // left over from before a respring
+        static int musicToken;
+        notify_register_dispatch(kDateLyricsMusicNotification, &musicToken, dispatch_get_main_queue(), ^(int token) {
+            uint64_t message = 0;
+            if (notify_get_state(token, &message) == NOTIFY_STATUS_OK) DateLyricsMusicReceived(message);
+        });
+        static int scrubToken;
+        notify_register_dispatch(kDateLyricsScrubNotification, &scrubToken, dispatch_get_main_queue(), ^(int token) {
+            uint64_t message = 0;
+            if (notify_get_state(token, &message) == NOTIFY_STATUS_OK) DateLyricsScrubReceived(message);
+        });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, DateLyricsHandleScoreChanged, CFSTR("com.shalamand3r.datelyrics/score.changed"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, DateLyricsRefreshSharedLyrics, CFSTR("com.shalamand3r.corelyrics/CacheUpdated"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 
         %init(DateLyricsSpringBoard);
-        if (gDateLyricsNativeTransitionProbe) {
-            DateLyricsDiagnosticInventoryMethods();
-            %init(DateLyricsDiagnostics);
-        }
     } else if (DateLyricsIsMusicHost()) {
         dlopen("/System/Library/PrivateFrameworks/AppSupport.framework/AppSupport", RTLD_NOW);
         %init(DateLyricsPrimary);

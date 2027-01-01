@@ -3,7 +3,6 @@
 #import "../DateLyricsStorage.h"
 #import "../DateLyricsExternalTrack.h"
 #import "../DateLyricsJSON.h"
-#import "../DateLyricsFetchSettings.h"
 
 static NSArray<NSString *> *PVFeedNowPlayingPaths(void) {
     return DateLyricsStorageNowPlayingPaths();
@@ -28,12 +27,20 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
     if (![lines isKindOfClass:NSArray.class]) return nil;
 
     NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:lines.count];
-    for (NSDictionary *line in lines) {
-        if (![line isKindOfClass:NSDictionary.class]) continue;
+    BOOL timed = NO;   // text without any timing has every start at zero and is not shown
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        NSDictionary *line = DateLyricsJSONDictionary(lines[i]);
+        if (!line) continue;
         NSString *text = DateLyricsJSONString(line[@"text"]);
         double begin = DateLyricsJSONDouble(line[@"begin"], NAN);
         double end = DateLyricsJSONDouble(line[@"end"], NAN);
-        if (!isfinite(begin) || !isfinite(end) || begin < 0 || end <= begin) continue;
+        if (!isfinite(begin) || !isfinite(end) || begin < 0) continue;
+        timed |= end > begin || begin > 0.001;
+        if (end <= begin) {
+            // the tweak also shows lines that only have a start time. they last until the next one.
+            double next = i + 1 < lines.count ? DateLyricsJSONDouble(DateLyricsJSONDictionary(lines[i + 1])[@"begin"], NAN) : NAN;
+            end = next > begin ? next : begin + 5.0;
+        }
         NSMutableArray<NSDictionary *> *words = [NSMutableArray array];
         for (id rawWord in DateLyricsJSONArray(line[@"words"])) {
             NSDictionary *word = DateLyricsJSONDictionary(rawWord);
@@ -41,10 +48,11 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
             double wordBegin = DateLyricsJSONDouble(word[@"b"], NAN);
             double wordEnd = DateLyricsJSONDouble(word[@"e"], NAN);
             if (t.length == 0 || !isfinite(wordBegin) || !isfinite(wordEnd) ||
-                wordBegin < begin || wordEnd <= wordBegin || wordEnd > end) continue;
+                wordBegin < begin || wordEnd <= wordBegin) continue;
             [words addObject:@{@"text": t, @"sep": DateLyricsJSONString(word[@"s"]) ?: @"",
                                @"begin": @(wordBegin), @"end": @(wordEnd),
                                @"bg": @(DateLyricsJSONNumber(word[@"bg"]).boolValue)}];
+            timed = YES;
         }
         if (words.count == 0) {
             if (![text isKindOfClass:NSString.class] || text.length == 0) continue;
@@ -52,7 +60,7 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
         }
         [out addObject:@{@"begin": @(begin), @"end": @(end), @"words": words}];
     }
-    return out;
+    return timed ? out : nil;
 }
 
 @implementation DateLyricsPreviewFeed {
@@ -61,6 +69,8 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
     BOOL _running;
     int _scoreNotificationToken;
     NSUInteger _loadGeneration;
+    NSUInteger _pollGeneration;
+    BOOL _polling;
 
     // latest now-playing note.
     NSInteger _track;
@@ -108,8 +118,7 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
         dispatch_get_main_queue(), ^(__unused int unusedToken) { [weakSelf scoreDidChange]; }) == NOTIFY_STATUS_OK)
         _scoreNotificationToken = token;
     // a provider may have upgraded the cached score while settings was closed.
-    [self readNowPlaying];
-    if (_track > 0) [self loadScoreForTrack:_track];
+    _cacheTrack = 0;
     [self poll];
     _timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) { [weakSelf poll]; }];
     [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
@@ -121,6 +130,8 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
         notify_cancel(_scoreNotificationToken);
         _scoreNotificationToken = -1;
     }
+    _pollGeneration++;
+    _polling = NO;
     _loadGeneration++;
     _loadingTrack = 0;
     [_timer invalidate];
@@ -134,26 +145,45 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
     return _elapsed + (_rate > 0.0 ? age * _rate : 0.0);
 }
 
-- (void)readNowPlaying {
+// Returns a snapshot without touching main-thread view or playback state.
+- (NSDictionary *)readNowPlaying {
     for (NSString *path in PVFeedNowPlayingPaths()) {
         NSData *data = [NSData dataWithContentsOfFile:path];
         if (data.length == 0) continue;
-        NSDictionary *note = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (![note isKindOfClass:NSDictionary.class]) continue;
-        _track = DateLyricsJSONTrackID(note[@"trackId"]);
-        _elapsed = DateLyricsJSONDouble(note[@"elapsed"], NAN);
-        _rate = DateLyricsJSONDouble(note[@"rate"], NAN);
-        _wall = DateLyricsJSONDouble(note[@"wall"], NAN);
-        if (!isfinite(_elapsed) || !isfinite(_rate) || !isfinite(_wall) || _elapsed < 0 || _wall <= 0) _track = 0;
-        return;
+        NSDictionary *note = DateLyricsJSONDictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
+        if (!note) continue;
+        double elapsed = DateLyricsJSONDouble(note[@"elapsed"], NAN);
+        double rate = DateLyricsJSONDouble(note[@"rate"], NAN);
+        double wall = DateLyricsJSONDouble(note[@"wall"], NAN);
+        if (!isfinite(elapsed) || !isfinite(rate) || !isfinite(wall) || elapsed < 0 || wall <= 0) return nil;
+        return @{@"trackId": @(DateLyricsJSONTrackID(note[@"trackId"])),
+                 @"elapsed": @(elapsed), @"rate": @(rate), @"wall": @(wall)};
     }
-    _track = 0;
+    return nil;
 }
 
 - (void)poll {
-    if (!_running) return;
-    [self readNowPlaying];
+    if (!_running || _polling) return;
+    _polling = YES;
+    NSUInteger generation = ++_pollGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *note = [weakSelf readNowPlaying];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DateLyricsPreviewFeed *feed = weakSelf;
+            if (!feed || !feed->_running || generation != feed->_pollGeneration) return;
+            feed->_polling = NO;
+            feed->_track = [note[@"trackId"] integerValue];
+            feed->_elapsed = [note[@"elapsed"] doubleValue];
+            feed->_rate = [note[@"rate"] doubleValue];
+            feed->_wall = [note[@"wall"] doubleValue];
+            [feed updateState];
+        });
+    });
+}
 
+- (void)updateState {
+    if (!_running) return;
     BOOL live = NO;
     if (_track > 0) {
         if (_cacheTrack == _track && _cacheLines.count > 0) {
@@ -166,6 +196,10 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
 
     if (live) {
         if (_shownTrack != _track) [self applyLive];
+    } else if (_shownTrack != 0 && _track > 0 && _loadingTrack == _track) {
+        // views without lines keep their last frame, so the sample does not flash up between two songs.
+        for (DateLyricsPreviewView *view in _views) view.lines = nil;
+        _shownTrack = -1;   // no song: going back to the one before has to show its lines again
     } else if (_shownTrack != 0 || !_placeholderApplied) {
         [self applyPlaceholder];
     }
@@ -189,17 +223,23 @@ static NSArray<NSDictionary *> *PVFeedLinesFromScore(NSData *data) {
         dispatch_async(dispatch_get_main_queue(), ^{
             DateLyricsPreviewFeed *feed = weakSelf;
             if (!feed || !feed->_running || generation != feed->_loadGeneration) return;
+            if (track != feed->_track) { feed->_loadingTrack = 0; return; }
             feed->_loadingTrack = 0;
             feed->_cacheTrack = track;
             // loading is identified by its source; a real one-line score is valid.
             feed->_cacheLines = lines.count > 0 ? lines : nil;
-            feed->_cacheEnd = [feed->_cacheLines.lastObject[@"end"] doubleValue];
+            feed->_cacheEnd = 0;
+            // Overlapping vocals can outlast the last line in begin-time order.
+            for (NSDictionary *line in feed->_cacheLines)
+                feed->_cacheEnd = MAX(feed->_cacheEnd, [line[@"end"] doubleValue]);
             // missing/inaccessible/loading scores retry on the 1 hz timer. polling
             // immediately on failure recursively launches unbounded disk/json work.
             if (feed->_cacheLines) {
                 // force adoption even when a provider update kept the same id.
                 feed->_shownTrack = 0;
-                [feed poll];
+                [feed updateState];
+            } else if (feed->_shownTrack != 0) {
+                [feed applyPlaceholder];
             }
         });
     });

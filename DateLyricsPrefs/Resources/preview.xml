@@ -1,39 +1,32 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word" xml:lang="en">
-  <head>
-    <metadata>
-      <ttm:agent type="person" xml:id="v1"/>
-    </metadata>
-  </head>
-  <body dur="0:25.572">
-    <div begin="0.000" end="25.572" itunes:songPart="Verse">
-      <p begin="0.500" end="2.938" itunes:key="L1" ttm:agent="v1">
-        <span begin="0.500" end="0.926">Life's</span> <span begin="0.926" end="1.539">better</span> <span begin="1.539" end="1.747">on</span> <span begin="1.747" end="2.938">Saturn</span>
-      </p>
-      <p begin="3.142" end="5.566" itunes:key="L2" ttm:agent="v1">
-        <span begin="3.142" end="3.610">Got</span> <span begin="3.610" end="3.897">to</span> <span begin="3.897" end="4.230">break</span> <span begin="4.230" end="4.563">this</span> <span begin="4.563" end="5.566">pattern</span>
-      </p>
-      <p begin="5.664" end="7.565" itunes:key="L3" ttm:agent="v1">
-        <span begin="5.664" end="5.857">Of</span> <span begin="5.857" end="6.588">floating</span> <span begin="6.588" end="7.565">away</span>
-      </p>
-      <p begin="7.265" end="11.407" itunes:key="L4" ttm:agent="v1">
-        <span begin="7.265" end="10.645">Ooh</span> <span ttm:role="x-bg"><span begin="10.645" end="11.145">(Ooh,</span> <span begin="11.145" end="11.407">ooh)</span></span>
-      </p>
-      <p begin="11.175" end="13.671" itunes:key="L5" ttm:agent="v1">
-        <span begin="11.175" end="11.690">Find</span> <span begin="11.690" end="12.311">something</span> <span begin="12.311" end="12.610">worth</span> <span begin="12.610" end="13.671">saving</span>
-      </p>
-      <p begin="13.921" end="16.386" itunes:key="L6" ttm:agent="v1">
-        <span begin="13.921" end="14.412">It's</span> <span begin="14.412" end="14.694">all</span> <span begin="14.694" end="15.034">for</span> <span begin="15.034" end="15.313">the</span> <span begin="15.313" end="16.386">taking</span>
-      </p>
-      <p begin="16.644" end="18.183" itunes:key="L7" ttm:agent="v1">
-        <span begin="16.644" end="16.952">I'll</span> <span begin="16.952" end="17.660">always</span> <span begin="17.660" end="18.183">say</span>
-      </p>
-      <p begin="18.288" end="21.736" itunes:key="L8" ttm:agent="v1">
-        <span begin="18.288" end="19.053">I'll</span> <span begin="19.053" end="19.749">be</span> <span begin="19.749" end="20.314">better</span> <span begin="20.314" end="20.695">on</span> <span begin="20.695" end="21.736">Saturn</span>
-      </p>
-      <p begin="22.246" end="24.572" itunes:key="L9" ttm:agent="v1">
-        <span begin="22.246" end="22.625">None</span> <span begin="22.625" end="22.990">of</span> <span begin="22.990" end="23.342">this</span> <span begin="23.342" end="24.572">matters</span>
-      </p>
+<!-- made up for the preview. every verse has its own clock, they are played in any order. -->
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xml:lang="en">
+  <body>
+    <div>
+      <p begin="0.400" end="4.912"><span begin="0.400" end="1.120">Neon</span> <span begin="1.120" end="1.480">on</span> <span begin="1.480" end="1.840">my</span> <span begin="1.840" end="2.812">sneakers,</span> <span begin="2.812" end="3.532">city's</span> <span begin="3.532" end="3.892">wide</span> <span begin="3.892" end="4.912">awake</span></p>
+      <p begin="5.412" end="9.654"><span begin="5.412" end="5.772">Two</span> <span begin="5.772" end="6.132">left</span> <span begin="6.132" end="6.492">feet</span> <span begin="6.492" end="6.852">but</span> <span begin="6.852" end="7.212">I</span> <span begin="7.212" end="7.932">never</span> <span begin="7.932" end="8.292">miss</span> <span begin="8.292" end="8.652">a</span> <span begin="8.652" end="9.312">break</span> <span ttm:role="x-bg"><span begin="8.112" end="8.940">(Never</span> <span begin="8.940" end="9.654">miss)</span></span></p>
+      <p begin="9.812" end="15.532"><span begin="9.812" end="10.172">Tap</span> <span begin="10.172" end="10.658">tap,</span> <span begin="10.658" end="11.018">spin</span> <span begin="11.018" end="11.378">it</span> <span begin="11.378" end="11.864">back,</span> <span begin="11.864" end="13.304">everybody</span> <span begin="13.304" end="14.064">shake</span> <span ttm:role="x-bg"><span begin="13.700" end="14.259">(Shake,</span> <span begin="14.259" end="14.818">shake,</span> <span begin="14.818" end="15.532">shake)</span></span></p>
+    </div>
+    <div>
+      <p begin="0.400" end="7.871"><span begin="0.400" end="1.120">Pancakes</span> <span begin="1.120" end="1.480">on</span> <span begin="1.480" end="1.840">the</span> <span begin="1.840" end="2.960">ceiling</span> <span ttm:role="x-bg"><span begin="1.960" end="2.797">(Ooh,</span> <span begin="2.797" end="3.417">la</span> <span begin="3.417" end="4.037">la</span> <span begin="4.037" end="4.874">la,</span> <span begin="4.874" end="5.711">ooh,</span> <span begin="5.711" end="6.331">la</span> <span begin="6.331" end="6.951">la</span> <span begin="6.951" end="7.871">la)</span></span></p>
+      <p begin="3.460" end="6.260"><span begin="3.460" end="4.180">Syrup</span> <span begin="4.180" end="4.540">on</span> <span begin="4.540" end="4.900">the</span> <span begin="4.900" end="6.260">moon</span></p>
+      <p begin="6.760" end="14.026"><span begin="6.760" end="7.120">Got</span> <span begin="7.120" end="7.480">my</span> <span begin="7.480" end="7.840">socks</span> <span begin="7.840" end="8.560">mismatched</span> <span begin="8.560" end="8.920">and</span> <span begin="8.920" end="9.280">I'm</span> <span begin="9.280" end="10.000">dancing</span> <span begin="10.000" end="10.360">with</span> <span begin="10.360" end="10.720">a</span> <span begin="10.720" end="11.206">spoon,</span> <span begin="11.206" end="11.926">humming</span> <span begin="11.926" end="12.286">my</span> <span begin="12.286" end="12.646">own</span> <span begin="12.646" end="13.366">little</span> <span begin="13.366" end="14.026">tune</span></p>
+      <p begin="14.526" end="15.786"><span begin="14.526" end="15.786">Hey!</span></p>
+      <p begin="16.286" end="18.978"><span begin="16.286" end="18.846">Stay</span> <span ttm:role="x-bg"><span begin="17.146" end="17.705">(Stay,</span> <span begin="17.705" end="18.264">stay,</span> <span begin="18.264" end="18.978">stay)</span></span></p>
+    </div>
+    <div>
+      <p begin="0.400" end="2.960"><span begin="0.400" end="1.120">Penguin</span> <span begin="1.120" end="1.480">in</span> <span begin="1.480" end="1.840">a</span> <span begin="1.840" end="2.960">taxi</span></p>
+      <p begin="3.460" end="5.888"><span begin="3.460" end="3.820">Told</span> <span begin="3.820" end="4.180">him</span> <span begin="4.180" end="4.540">keep</span> <span begin="4.540" end="4.900">the</span> <span begin="4.900" end="5.660">change</span> <span ttm:role="x-bg"><span begin="4.760" end="5.174">(Keep</span> <span begin="5.174" end="5.888">it!)</span></span></p>
+      <p begin="6.160" end="8.278"><span begin="6.160" end="6.646">Left,</span> <span begin="6.646" end="7.132">right,</span> <span begin="7.132" end="7.618">up,</span> <span begin="7.618" end="8.278">down</span></p>
+      <p begin="8.778" end="11.178"><span begin="8.778" end="9.858">Everything</span> <span begin="9.858" end="10.218">is</span> <span begin="10.218" end="11.178">strange</span></p>
+      <p begin="11.678" end="15.877"><span begin="11.678" end="12.038">Zoom</span> <span begin="12.038" end="12.398">zoom</span> <span begin="12.398" end="12.758">through</span> <span begin="12.758" end="13.118">the</span> <span begin="13.118" end="13.604">rain,</span> <span begin="13.604" end="14.324">faster</span> <span begin="14.324" end="14.684">than</span> <span begin="14.684" end="15.044">the</span> <span begin="15.044" end="15.804">train</span> <span ttm:role="x-bg"><span begin="14.604" end="15.163">(Zoom,</span> <span begin="15.163" end="15.877">zoom)</span></span></p>
+    </div>
+    <div>
+      <p begin="0.400" end="3.940"><span begin="0.400" end="1.120">Robots</span> <span begin="1.120" end="1.840">doing</span> <span begin="1.840" end="2.560">cartwheels</span> <span begin="2.560" end="2.920">down</span> <span begin="2.920" end="3.280">the</span> <span begin="3.280" end="3.940">hall</span></p>
+      <p begin="4.440" end="9.732"><span begin="4.440" end="4.800">Skates</span> <span begin="4.800" end="5.286">on,</span> <span begin="5.286" end="5.646">arms</span> <span begin="5.646" end="6.132">out,</span> <span begin="6.132" end="6.852">bouncing</span> <span begin="6.852" end="7.212">off</span> <span begin="7.212" end="7.572">the</span> <span begin="7.572" end="8.332">wall</span> <span ttm:role="x-bg"><span begin="7.900" end="8.459">(Bounce!</span> <span begin="8.459" end="9.018">Bounce!</span> <span begin="9.018" end="9.732">Bounce!)</span></span></p>
+      <p begin="11.164" end="17.237"><span begin="11.164" end="11.524">Count</span> <span begin="11.524" end="11.884">it</span> <span begin="11.884" end="12.370">up,</span> <span begin="12.370" end="12.856">three,</span> <span begin="12.856" end="13.342">four,</span> <span begin="13.342" end="14.002">five</span> <span ttm:role="x-bg"><span begin="12.702" end="13.252">(Count</span> <span begin="13.252" end="13.994">it,</span> <span begin="13.994" end="14.544">count</span> <span begin="14.544" end="15.287">it,</span> <span begin="15.287" end="15.837">count</span> <span begin="15.837" end="16.387">it</span> <span begin="16.387" end="17.237">up)</span></span></p>
+      <p begin="14.502" end="16.862"><span begin="14.502" end="16.862">Whoa</span></p>
+      <p begin="17.362" end="21.202"><span begin="17.362" end="17.722">Shoes</span> <span begin="17.722" end="18.442">untied</span> <span begin="18.442" end="18.802">and</span> <span begin="18.802" end="19.162">I</span> <span begin="19.162" end="19.522">still</span> <span begin="19.522" end="19.882">got</span> <span begin="19.882" end="20.242">the</span> <span begin="20.242" end="21.202">drive</span></p>
     </div>
   </body>
 </tt>

@@ -1,4 +1,4 @@
-#import "CoreLyrics/CoreLyricsStorage.h"
+#import "SDK/CoreLyrics/CoreLyricsStorage.h"
 #pragma once
 #import <Foundation/Foundation.h>
 #import <sys/stat.h>
@@ -10,7 +10,6 @@
 static NSString *const DateLyricsSharedDirectory = @"/var/mobile/Library/DateLyrics";
 static NSString *const DateLyricsLegacySharedDirectory = @"/var/jb/var/mobile/Library/DateLyrics";
 static NSString *const DateLyricsExternalScoreDirectory = @"/var/mobile/Library/DateLyrics/External";
-static NSString *const DateLyricsTokenFilename = @"musixmatch-token.json";
 
 @protocol DateLyricsStorageApplicationProxy <NSObject>
 + (id)applicationProxyForIdentifier:(NSString *)identifier;
@@ -87,14 +86,6 @@ static inline NSArray<NSString *> *DateLyricsStorageCacheRoots(Class proxyClass)
 static inline NSArray<NSString *> *DateLyricsStorageNowPlayingPaths(void) {
     return @[[DateLyricsSharedDirectory stringByAppendingPathComponent:@"nowplaying.json"],
              [DateLyricsLegacySharedDirectory stringByAppendingPathComponent:@"nowplaying.json"]];
-}
-
-static inline NSArray<NSString *> *DateLyricsStorageDebugLogPaths(Class proxyClass) {
-    NSMutableArray *paths = [@[[DateLyricsSharedDirectory stringByAppendingPathComponent:@"tweak-debug.log"],
-                              [DateLyricsLegacySharedDirectory stringByAppendingPathComponent:@"tweak-debug.log"]] mutableCopy];
-    NSString *music = DateLyricsStorageMusicDirectory(proxyClass);
-    if (music.length) [paths addObject:[music stringByAppendingPathComponent:@"tweak-debug.log"]];
-    return paths;
 }
 
 static inline BOOL DateLyricsIsLyricCacheFile(NSString *filename, NSString *directory) {

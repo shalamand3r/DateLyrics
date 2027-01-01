@@ -3,50 +3,41 @@
 <plist version="1.0">
 <dict>
 	<key>title</key>
-	<string>Lyric Services</string>
+	<string>Online Lyrics</string>
 	<key>items</key>
 	<array>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Service Priority</string>
 			<key>footerText</key>
-			<string>Drag to set the lookup order. Line-by-line lyrics appear as soon as available; Services with word timing can upgrade them automatically.</string>
+			<string>Finds missing lyrics, adds word-by-word timing and supports other music apps.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Enabled</string>
+			<key>key</key>
+			<string>MusixmatchEnabled</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.shalamand3r.datelyrics</string>
+			<key>PostNotification</key>
+			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
+			<key>iconImageSystem</key>
+			<dict>
+				<key>name</key>
+				<string>power</string>
+			</dict>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Request Timeout</string>
+			<string>Services</string>
 			<key>footerText</key>
-			<string>Maximum wait for each online request. Network errors can still end a request; skipping songs cancels the old lookup.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSegmentCell</string>
-			<key>key</key>
-			<string>LyricsRequestTimeout</string>
-			<key>label</key>
-			<string>Request Timeout</string>
-			<key>default</key>
-			<integer>15</integer>
-			<key>defaults</key>
-			<string>com.shalamand3r.datelyrics</string>
-			<key>PostNotification</key>
-			<string>com.shalamand3r.datelyrics/ReloadPrefs</string>
-			<key>validTitles</key>
-			<array>
-				<string>Short</string>
-				<string>Long</string>
-				<string>No Limit</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>5</integer>
-				<integer>15</integer>
-				<integer>21</integer>
-			</array>
+			<string>Drag to set which service is asked first. Word-by-word timing can still replace line-by-line lyrics.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -86,7 +77,7 @@
 			<key>label</key>
 			<string>Musixmatch Token</string>
 			<key>footerText</key>
-			<string>Paste your own Musixmatch token here if you want.</string>
+			<string>Optional. Without your own token, an anonymous one is used.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -95,6 +86,11 @@
 			<string>MusixmatchUserToken</string>
 			<key>label</key>
 			<string>Token</string>
+			<key>iconImageSystem</key>
+			<dict>
+				<key>name</key>
+				<string>key.fill</string>
+			</dict>
 			<key>placeholder</key>
 			<string>Optional token</string>
 			<key>default</key>

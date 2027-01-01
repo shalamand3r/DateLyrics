@@ -1,14 +1,19 @@
 TARGET := iphone:clang:16.5:16.0
 THEOS_PACKAGE_SCHEME = rootless
-INSTALL_TARGET_PROCESSES = Music SpringBoard
+INSTALL_TARGET_PROCESSES = Music SpringBoard MediaRemoteUI
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = DateLyrics
+TWEAK_NAME = DateLyrics DateLyricsScrub
 DateLyrics_FILES = DateLyrics.xm
 DateLyrics_LIBRARIES = CoreLyrics
-DateLyrics_LDFLAGS = -L$(THEOS_PROJECT_DIR)/LyricBridge/SDK
+DateLyrics_LDFLAGS = -L$(THEOS_PROJECT_DIR)/SDK
 DateLyrics_CFLAGS = -fobjc-arc
+
+# runs inside the player on the lock screen. reports where the finger drags the song, and how loud it is.
+DateLyricsScrub_FILES = DateLyricsScrub.xm DateLyricsMusic.xm
+DateLyricsScrub_FRAMEWORKS = UIKit QuartzCore
+DateLyricsScrub_CFLAGS = -fobjc-arc
 
 SUBPROJECTS = DateLyricsPrefs tools/install-helper
 

@@ -4,7 +4,6 @@
 
 static BOOL DateLyricsResetDiagnosticPreferences(CFStringRef domain) {
     CFPreferencesSetAppValue(CFSTR("DebugLogging"), kCFBooleanFalse, domain);
-    CFPreferencesSetAppValue(CFSTR("NativeTransitionProbe"), kCFBooleanFalse, domain);
     return CFPreferencesAppSynchronize(domain);
 }
 

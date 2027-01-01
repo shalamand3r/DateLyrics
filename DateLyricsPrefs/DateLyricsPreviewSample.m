@@ -1,4 +1,29 @@
 #import "DateLyricsPreviewSample.h"
+#import "../DateLyricsBreaks.h"
+
+static NSDictionary *DateLyricsPreviewBreak(double begin, double end) {
+    NSMutableArray<NSDictionary *> *dots = [NSMutableArray array];
+    for (NSUInteger i = 0; i < DateLyricsBreakDots; i++) {
+        [dots addObject:@{@"text": [DateLyricsBreakText(DateLyricsBreakDots) substringWithRange:NSMakeRange(i * 2, 1)],
+                          @"begin": @(DateLyricsBreakDotTime(begin, end, i)), @"end": @(DateLyricsBreakDotTime(begin, end, i + 1)), @"bg": @NO}];
+    }
+    return @{@"begin": @(begin), @"end": @(end), @"words": dots, @"break": @YES};
+}
+
+/// adds the breaks where the tweak shows them, see datelyricsaddbreaks there.
+NSArray<NSDictionary *> *DateLyricsPreviewLinesWithBreaks(NSArray<NSDictionary *> *lines) {
+    NSMutableArray<NSDictionary *> *all = [NSMutableArray arrayWithCapacity:lines.count];
+    double sungUntil = 0.0;
+    lines = [lines sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [x[@"begin"] compare:y[@"begin"]]; }];
+    for (NSDictionary *line in lines) {
+        double begin = [line[@"begin"] doubleValue];
+        if (begin - sungUntil > DateLyricsBreakLength) [all addObject:DateLyricsPreviewBreak(sungUntil, begin)];
+        [all addObject:line];
+        sungUntil = MAX(sungUntil, [line[@"end"] doubleValue]);
+        for (NSDictionary *word in line[@"words"]) sungUntil = MAX(sungUntil, [word[@"end"] doubleValue]);
+    }
+    return all;
+}
 
 @interface DateLyricsPreviewWord : NSObject
 @property (nonatomic, copy) NSString *text;
@@ -17,6 +42,7 @@
 @property (nonatomic, assign) double endTime;
 @property (nonatomic, copy) NSArray<NSNumber *> *wordBeginTimes;
 @property (nonatomic, copy) NSArray<NSNumber *> *wordEndTimes;
+@property (nonatomic, assign) NSUInteger verse;
 @end
 @implementation DateLyricsPreviewLine
 @end
@@ -27,6 +53,7 @@
 @property (nonatomic, assign) NSInteger backgroundDepth;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *spanIsBgStack;
 @property (nonatomic, assign) BOOL insideP;
+@property (nonatomic, assign) NSUInteger verse;
 @property (nonatomic, assign) double currentPBegin;
 @property (nonatomic, assign) double currentPEnd;
 @property (nonatomic, assign) double currentSpanBegin;
@@ -52,7 +79,9 @@
 }
 
 - (void)parser:(NSXMLParser *)parser didStartElement:(NSString *)elementName namespaceURI:(NSString *)namespaceURI qualifiedName:(NSString *)qName attributes:(NSDictionary<NSString *, NSString *> *)attributeDict {
-    if ([elementName isEqualToString:@"p"]) {
+    if ([elementName isEqualToString:@"div"]) {
+        _verse++;
+    } else if ([elementName isEqualToString:@"p"]) {
         _insideP = YES;
         [_currentWords removeAllObjects];
         _backgroundDepth = 0;
@@ -123,6 +152,7 @@
 
         DateLyricsPreviewLine *line = [[DateLyricsPreviewLine alloc] init];
         line.text = [text copy];
+        line.verse = _verse;
         line.wordRanges = [ranges copy];
         line.wordIsBackground = [bgFlags copy];
         line.beginTime = _currentPBegin;
@@ -147,7 +177,7 @@ static NSArray<DateLyricsPreviewLine *> *DateLyricsLoadPreviewLines(void) {
     return delegate.lines.count > 0 ? [delegate.lines copy] : nil;
 }
 
-static NSArray<NSDictionary *> *DateLyricsPreviewLineDictionaries(NSArray<DateLyricsPreviewLine *> *lines) {
+static NSArray<NSDictionary *> *DateLyricsPreviewLineDictionaries(NSArray<DateLyricsPreviewLine *> *lines, double later) {
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     for (DateLyricsPreviewLine *line in lines) {
         NSMutableArray<NSDictionary *> *words = [NSMutableArray array];
@@ -155,13 +185,34 @@ static NSArray<NSDictionary *> *DateLyricsPreviewLineDictionaries(NSArray<DateLy
             NSRange r = [line.wordRanges[i] rangeValue];
             if (NSMaxRange(r) > line.text.length) continue;
             [words addObject:@{@"text": [line.text substringWithRange:r],
-                               @"begin": line.wordBeginTimes[i],
-                               @"end": line.wordEndTimes[i],
+                               @"begin": @(line.wordBeginTimes[i].doubleValue + later),
+                               @"end": @(line.wordEndTimes[i].doubleValue + later),
                                @"bg": line.wordIsBackground[i]}];
         }
-        [out addObject:@{@"begin": @(line.beginTime), @"end": @(line.endTime), @"words": words}];
+        [out addObject:@{@"begin": @(line.beginTime + later), @"end": @(line.endTime + later), @"words": words}];
     }
     return out;
+}
+
+/// the verses in any order, with a short break after each, so that the sample shows its picture too.
+static NSArray<NSDictionary *> *DateLyricsShuffledPreview(NSArray<DateLyricsPreviewLine *> *lines) {
+    NSMutableDictionary<NSNumber *, NSMutableArray<DateLyricsPreviewLine *> *> *verses = [NSMutableDictionary dictionary];
+    for (DateLyricsPreviewLine *line in lines) {
+        if (!verses[@(line.verse)]) verses[@(line.verse)] = [NSMutableArray array];
+        [verses[@(line.verse)] addObject:line];
+    }
+    NSMutableArray<NSNumber *> *order = [verses.allKeys mutableCopy];
+    for (NSUInteger i = order.count; i > 1; i--) [order exchangeObjectAtIndex:i - 1 withObjectAtIndex:arc4random_uniform((uint32_t)i)];
+    NSMutableArray<NSDictionary *> *all = [NSMutableArray array];
+    double start = 0.0;
+    for (NSNumber *verse in order) {
+        [all addObjectsFromArray:DateLyricsPreviewLineDictionaries(verses[verse], start)];
+        double end = 0.0;
+        for (DateLyricsPreviewLine *line in verses[verse]) end = MAX(end, line.endTime);
+        start += end + 4.0;
+        [all addObject:DateLyricsPreviewBreak(start - 3.9, start)];
+    }
+    return all;
 }
 
 /// the built-in sample shown when no song is playing. shared by the settings page and the font page.
@@ -170,22 +221,16 @@ NSArray<NSDictionary *> *DateLyricsSharedPreviewData(void) {
     if (data) return data;
     NSArray<DateLyricsPreviewLine *> *lines = DateLyricsLoadPreviewLines();
     if (lines.count > 0) {
-        data = DateLyricsPreviewLineDictionaries(lines);
+        data = DateLyricsShuffledPreview(lines);
     } else {
-        // preview.xml missing: a tiny built-in song so the preview still works.
+        // preview.xml missing: a single line, so the preview still works.
         data = @[
-            @{@"begin": @0.5, @"end": @4.0, @"words": @[
-                @{@"text": @"Life's", @"begin": @0.5, @"end": @1.2, @"bg": @NO},
-                @{@"text": @"better", @"begin": @1.2, @"end": @2.0, @"bg": @NO},
-                @{@"text": @"on", @"begin": @2.0, @"end": @2.4, @"bg": @NO},
-                @{@"text": @"Saturn", @"begin": @2.4, @"end": @4.0, @"bg": @NO}]},
-            @{@"begin": @4.5, @"end": @8.5, @"words": @[
-                @{@"text": @"Find", @"begin": @4.5, @"end": @5.2, @"bg": @NO},
-                @{@"text": @"something", @"begin": @5.2, @"end": @6.2, @"bg": @NO},
-                @{@"text": @"worth", @"begin": @6.2, @"end": @7.0, @"bg": @NO},
-                @{@"text": @"saving", @"begin": @7.0, @"end": @8.5, @"bg": @NO}]},
+            @{@"begin": @0.5, @"end": @2.5, @"words": @[
+                @{@"text": @"Pancakes", @"begin": @0.5, @"end": @1.0, @"bg": @NO},
+                @{@"text": @"on", @"begin": @1.0, @"end": @1.2, @"bg": @NO},
+                @{@"text": @"the", @"begin": @1.2, @"end": @1.4, @"bg": @NO},
+                @{@"text": @"ceiling", @"begin": @1.4, @"end": @2.5, @"bg": @NO}]},
         ];
     }
     return data;
 }
-

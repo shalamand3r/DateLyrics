@@ -5,16 +5,16 @@
 /// it re-implements, in a self-contained way, what the tweak does to the date label so the
 /// preference pane can show the real effect of every setting: gradient progressive fill,
 /// word highlighting, marquee scrolling (same hold + smoothstep curve), split long lines,
-/// ad-libs, forced lowercase, custom font, and all five line transitions.
+/// ad-libs, forced lowercase, custom font, and the line change.
 ///
 /// `lines` is an array of dictionaries:
 ///   @"begin" / @"end"  nsnumber (seconds)
 ///   @"words"           nsarray of @{ @"text": nsstring, @"begin": nsnumber, @"end": nsnumber,
 ///                                    @"bg": nsnumber(bool), @"sep": nsstring (optional) }
+///   a line without word timing is a single word that begins before zero.
 ///
-/// `settings` uses the same keys as the tweak's preferences (forcelowercase, wordhighlighting,
-/// progressivefill, usecustomfont, customfontname, transitionsenabled, transitionstyle,
-/// transitionduration, splitlonglines, marqueeenabled, showadlibs).
+/// `settings` uses the same keys as the tweak's preferences (enabled, forcelowercase, usecustomfont,
+/// customfontname, splitlonglines, adlibstyle, breakdots, breakstyle).
 @interface DateLyricsPreviewView : UIView
 
 /// yes: header style, with a clock under the lyric line.
@@ -39,8 +39,5 @@
 /// re-reads `settings` and redraws the current line immediately, without a transition.
 - (void)applySettings:(NSDictionary *)settings;
 
-/// replays a line transition on the current line with the current style and duration, so a
-/// change to the transition settings is visible right away instead of at the next lyric.
-- (void)playTransitionDemo;
 
 @end
