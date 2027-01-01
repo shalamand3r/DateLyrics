@@ -73,7 +73,26 @@ static DateLyricsSungLetter DateLyricsSungLetterAt(double t, NSUInteger index, N
 
 #pragma mark - syllables
 
-/// the syllables of a line, each with the word it belongs to. `parts` have loc, len, begin and end.
+/// finds the voices of a line: an ad-lib can be sung at the same time as the words next to it. every run
+/// of words or ad-libs (`bg`) is a voice with a light of its own. nil when one of them is not sung in order.
+static NSArray<NSDictionary *> *DateLyricsSungVoices(NSArray<NSDictionary *> *parts) {
+    NSMutableArray *found = [NSMutableArray array];
+    NSUInteger voice = 0;
+    double lastBegin = -1.0, lastEnd = -1.0;
+    for (NSDictionary *part in parts) {
+        if (found.count && [part[@"bg"] boolValue] != [[found.lastObject objectForKey:@"bg"] boolValue]) { voice++; lastBegin = lastEnd = -1.0; }
+        double begin = [part[@"begin"] doubleValue], end = [part[@"end"] doubleValue];
+        if (begin < lastBegin || end < begin || begin < lastEnd - 0.05 || end < lastEnd) return nil;
+        lastBegin = begin; lastEnd = end;
+        NSMutableDictionary *entry = [part mutableCopy];
+        entry[@"voice"] = @(voice);
+        [found addObject:entry];
+    }
+    return voice ? found : parts;
+}
+
+/// the syllables of a line, each with the word it belongs to. `parts` have loc, len, begin and end, and
+/// their voice when there are more.
 static NSArray<NSDictionary *> *DateLyricsSungUnits(NSString *text, NSArray<NSDictionary *> *parts) {
     if (DateLyricsSungKeepsStill(text)) return nil;
     NSMutableArray<NSMutableDictionary *> *units = [NSMutableArray array];
@@ -86,10 +105,13 @@ static NSArray<NSDictionary *> *DateLyricsSungUnits(NSString *text, NSArray<NSDi
         while (range.length && [space characterIsMember:[text characterAtIndex:NSMaxRange(range) - 1]]) range.length--;
         if (!range.length) continue;
         if (units.count && range.location < end) return nil; // not in order
-        BOOL joined = units.count && range.location == end;
+        BOOL other = units.count && ![units.lastObject[@"voice"] ?: @0 isEqual:part[@"voice"] ?: @0];
+        BOOL joined = units.count && range.location == end && !other;
         end = NSMaxRange(range);
-        [units addObject:[@{@"loc": @(range.location), @"len": @(range.length), @"begin": part[@"begin"] ?: @0, @"end": part[@"end"] ?: @0,
-                            @"word": joined ? units.lastObject[@"word"] : @(units.count)} mutableCopy]];
+        NSMutableDictionary *unit = [@{@"loc": @(range.location), @"len": @(range.length), @"begin": part[@"begin"] ?: @0, @"end": part[@"end"] ?: @0,
+                                       @"word": joined ? units.lastObject[@"word"] : @(units.count)} mutableCopy];
+        unit[@"voice"] = part[@"voice"];
+        [units addObject:unit];
     }
     for (NSUInteger i = 0; i < units.count;) {
         NSUInteger last = i;
@@ -104,6 +126,7 @@ static NSArray<NSDictionary *> *DateLyricsSungUnits(NSString *text, NSArray<NSDi
             units[k][@"held"] = @(held);
             units[k][@"lead"] = @(to - from <= 2 ? 0.5 : [units[k][@"len"] unsignedIntegerValue] < 3 && k + 1 < units.count ? 0.25 : 0.12);
         }
+        if (last + 1 < units.count && ![units[last + 1][@"voice"] ?: @0 isEqual:units[last][@"voice"] ?: @0]) units[last][@"lead"] = @1.0;
         i = last + 1;
     }
     if (units.count) units.lastObject[@"lead"] = @1.0;
@@ -159,6 +182,45 @@ static NSUInteger DateLyricsSungIndex(NSArray<NSDictionary *> *units, double t) 
     return found;
 }
 
+/// the syllables of each voice, in the order of the letters.
+static NSArray<NSArray<NSDictionary *> *> *DateLyricsSungUnitsByVoice(NSArray<NSDictionary *> *units) {
+    NSMutableArray<NSMutableArray *> *voices = [NSMutableArray array];
+    id last = nil;
+    for (NSDictionary *unit in units) {
+        id voice = unit[@"voice"] ?: @0;
+        if (![voice isEqual:last]) [voices addObject:[NSMutableArray array]];
+        [voices.lastObject addObject:unit];
+        last = voice;
+    }
+    return voices;
+}
+
+/// the light of the first voice is called like that of a line with only one.
+static NSString *DateLyricsSungLane(NSDictionary *unit) {
+    NSUInteger voice = [unit[@"voice"] unsignedIntegerValue];
+    return voice ? [NSString stringWithFormat:@"voice %lu", (unsigned long)voice] : @"foreground";
+}
+
+/// what each voice that has begun is singing, or sang last.
+static NSArray<NSDictionary *> *DateLyricsSungSweeps(NSArray<NSDictionary *> *units, double t) {
+    NSMutableArray *sweeps = [NSMutableArray array];
+    for (NSArray<NSDictionary *> *voice in DateLyricsSungUnitsByVoice(units)) {
+        NSUInteger i = DateLyricsSungIndex(voice, t);
+        if (i == NSNotFound) continue;
+        NSUInteger from = [voice.firstObject[@"loc"] unsignedIntegerValue], to = [voice.lastObject[@"loc"] unsignedIntegerValue] + [voice.lastObject[@"len"] unsignedIntegerValue];
+        [sweeps addObject:@{@"loc": voice[i][@"loc"], @"len": voice[i][@"len"], @"begin": voice[i][@"begin"], @"end": voice[i][@"end"],
+                            @"lane": DateLyricsSungLane(voice[i]), @"voiceLoc": @(from), @"voiceLen": @(to - from)}];
+    }
+    return sweeps.count ? [sweeps copy] : nil;
+}
+
+/// the same for a part of the line.
+static inline NSArray<NSDictionary *> *DateLyricsSungSweepsInUnits(NSArray<NSDictionary *> *sweeps, NSArray<NSDictionary *> *units) {
+    double t = -HUGE_VAL;
+    for (NSDictionary *sweep in sweeps) t = MAX(t, [sweep[@"begin"] doubleValue]);
+    return DateLyricsSungSweeps(units, t);
+}
+
 static CGFloat DateLyricsSungHeadAt(NSArray<NSDictionary *> *units, NSArray<NSNumber *> *heads, double t) {
     NSUInteger i = DateLyricsSungIndex(units, t);
     if (i == NSNotFound || i + 1 >= heads.count) return heads.firstObject.doubleValue;
@@ -195,7 +257,8 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
 @property (nonatomic) CGPoint origin;
 @property (nonatomic) CGFloat fromLeft; // in a held word: how far the letter is from the word's start
 @property (nonatomic) double begin;
-@property (nonatomic) NSUInteger unit;
+@property (nonatomic) NSUInteger voice;
+@property (nonatomic) CGFloat head; // where the light waits before it
 @property (nonatomic) BOOL up;
 @end
 
@@ -218,10 +281,19 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
 @implementation DateLyricsSungWord
 @end
 
+@interface DateLyricsSungVoice : NSObject
+@property (nonatomic, copy) NSString *lane;
+@property (nonatomic, copy) NSArray<NSDictionary *> *units;
+@property (nonatomic, copy) NSArray<NSNumber *> *heads;
+@property (nonatomic) CGRect brightFrame; // for its bright view, which the owner adds and masks
+@property (nonatomic) CGRect lightFrame; // for that mask, which is as wide as the label
+@end
+@implementation DateLyricsSungVoice
+@end
+
 @interface DateLyricsSungLine : UIView
 @property (nonatomic, copy, readonly) NSArray<NSDictionary *> *units;
-@property (nonatomic, copy, readonly) NSArray<NSNumber *> *heads;
-@property (nonatomic, readonly) CGRect brightFrame; // for the bright view, which the owner adds and masks
+@property (nonatomic, copy, readonly) NSArray<DateLyricsSungVoice *> *voices; // mostly one
 @property (nonatomic, strong) UIColor *color;
 /// nil when the text does not fit the label, which then has to draw it itself.
 - (instancetype)initWithLabel:(UILabel *)label text:(NSString *)text font:(UIFont *)font units:(NSArray<NSDictionary *> *)units;
@@ -236,8 +308,8 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
 /// shown as still letters before, so its movement has to come in first.
 - (void)beginStill;
 /// into a still picture, or back into the song. it all goes on below while less and less of it shows, or
-/// more and more. `light` is where the light is on the way, and lifts what it reaches.
-- (void)turnStill:(BOOL)still at:(double)t rate:(double)rate start:(CFTimeInterval)start takes:(double)takes light:(CGFloat (^)(double part))light;
+/// more and more. `light` is where the light of a voice is on the way, and lifts what it reaches.
+- (void)turnStill:(BOOL)still at:(double)t rate:(double)rate start:(CFTimeInterval)start takes:(double)takes light:(CGFloat (^)(NSUInteger voice, double part))light;
 @end
 
 @implementation DateLyricsSungLine {
@@ -270,17 +342,38 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
     [layout ensureLayoutForTextContainer:container];
     if (ceil([text sizeWithAttributes:@{NSFontAttributeName: font}].width) > size.width + 1.0) return nil;
 
-    NSArray *heads = DateLyricsSungHeads(units, font, ^CGRect(NSRange range) {
+    CGRect (^place)(NSRange) = ^CGRect(NSRange range) {
         return [layout boundingRectForGlyphRange:[layout glyphRangeForCharacterRange:range actualCharacterRange:NULL] inTextContainer:container];
-    });
-    if (!heads) return nil;
+    };
+    NSMutableArray<DateLyricsSungVoice *> *voices = [NSMutableArray array];
+    for (NSArray<NSDictionary *> *own in DateLyricsSungUnitsByVoice(units)) {
+        DateLyricsSungVoice *voice = [DateLyricsSungVoice new];
+        voice.units = own;
+        voice.lane = DateLyricsSungLane(own.firstObject);
+        voice.heads = DateLyricsSungHeads(own, font, place);
+        if (!voice.heads) return nil;
+        [voices addObject:voice];
+    }
 
     CGFloat part = font.pointSize / kDateLyricsSungLetterSize;
     // room for the light around the letters, and for letters that have grown.
     CGFloat margin = ceil(font.lineHeight * kDateLyricsSungGrowth + (3.0 * kDateLyricsSungGlowRadius + kDateLyricsSungLift) * part);
     if (!(self = [super initWithFrame:CGRectInset((CGRect){CGPointZero, size}, -margin, -margin)])) return nil;
     _text = [text copy]; _font = font; _size = size; _alignment = label.textAlignment;
-    _units = [units copy]; _heads = heads; _part = part; _margin = margin;
+    _units = [units copy]; _voices = voices; _part = part; _margin = margin;
+    // two voices meet in the middle of the space between them.
+    CGFloat left = 0.0;
+    for (NSUInteger i = 0; i < voices.count; i++) {
+        CGFloat right = size.width;
+        if (i + 1 < voices.count) {
+            NSDictionary *last = voices[i].units.lastObject;
+            CGRect rect = place(NSMakeRange([last[@"loc"] unsignedIntegerValue], [last[@"len"] unsignedIntegerValue]));
+            right = MIN(size.width, MAX(left, (CGRectGetMaxX(rect) + voices[i + 1].heads.firstObject.doubleValue) / 2.0));
+        }
+        voices[i].brightFrame = CGRectMake(margin + left, 0.0, right - left, size.height + 2.0 * margin);
+        voices[i].lightFrame = CGRectMake(-left, 0.0, size.width, size.height + 2.0 * margin);
+        left = right;
+    }
     _syllables = [NSMutableArray array]; _words = [NSMutableArray array];
     _life = _lifeTo = 1.0;
     self.userInteractionEnabled = NO;
@@ -304,7 +397,9 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
     };
 
     NSMutableIndexSet *drawn = [NSMutableIndexSet indexSet];
+    NSUInteger voice = 0, before = 0; // the syllables of the voices before this one
     for (NSUInteger i = 0; i < units.count;) {
+        while (i - before >= voices[voice].units.count) before += voices[voice++].units.count;
         NSUInteger last = i;
         while (last + 1 < units.count && [units[last + 1][@"word"] isEqual:units[i][@"word"]]) last++;
         double held = [units[i][@"held"] doubleValue];
@@ -315,7 +410,8 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
                 [drawn addIndexesInRange:glyphs];
                 DateLyricsSungLetters *view = letters(glyphs, cut, CGPointZero);
                 view.begin = [units[k][@"begin"] doubleValue];
-                view.unit = k;
+                view.voice = voice;
+                view.head = voices[voice].heads[k - before].doubleValue;
                 [_syllables addObject:view];
             }
         } else {
@@ -355,10 +451,6 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
     }];
     self.maskView = cut;
     return self;
-}
-
-- (CGRect)brightFrame {
-    return CGRectMake(_margin, 0.0, _size.width, _size.height + 2.0 * _margin);
 }
 
 - (void)setColor:(UIColor *)color {
@@ -503,7 +595,7 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
     _life = _lifeTo = 0.0;
 }
 
-- (void)turnStill:(BOOL)still at:(double)t rate:(double)rate start:(CFTimeInterval)start takes:(double)takes light:(CGFloat (^)(double part))light {
+- (void)turnStill:(BOOL)still at:(double)t rate:(double)rate start:(CFTimeInterval)start takes:(double)takes light:(CGFloat (^)(NSUInteger voice, double part))light {
     double from = [self lifeNow], to = still ? 0.0 : 1.0;
     _life = from; _lifeTo = to; _lifeTakes = takes; _lifeAt = start;
     if (UIAccessibilityIsReduceMotionEnabled()) return;
@@ -529,9 +621,9 @@ static CGFloat DateLyricsSungBaseline(UIFont *font, CGFloat height, CGFloat pixe
         double y = [[view.layer valueForKeyPath:@"transform.translation.y"] doubleValue];
         double end = !still && t + rate * takes >= view.begin ? lift : 0.0, reached = 2.0;
         // the light still has to come by: then it lifts them like any other, just for a moment.
-        if (still && y > lift * 0.25 && view.unit < _heads.count)
+        if (still && y > lift * 0.25)
             for (NSUInteger i = 0; i <= steps && reached > 1.0; i++)
-                if (light((double)i / steps) > _heads[view.unit].doubleValue + 0.5) reached = (double)i / steps;
+                if (light(view.voice, (double)i / steps) > view.head + 0.5) reached = (double)i / steps;
         if (fabs(y) < 0.001 && end == 0.0 && reached > 1.0) continue;
         play(view.layer, @"transform.translation.y", ^id(double part) {
             return @(y + (end - y) * ease(part) + lift * ease((part - reached) / 0.3) * (1.0 - ease(part)));

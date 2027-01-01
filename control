@@ -1,6 +1,6 @@
 Package: com.shalamand3r.datelyrics
 Name: DateLyrics
-Version: 5.0
+Version: 5.0.1
 Architecture: iphoneos-arm64
 Depends: com.shalamand3r.corelyrics (>= 2.0), ellekit | mobilesubstrate (>= 0.9.5000), preferenceloader, firmware (>= 16.0)
 Description: Lyrics in the Lock Screen date view!

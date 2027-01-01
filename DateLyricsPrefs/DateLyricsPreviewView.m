@@ -202,29 +202,35 @@ static NSArray<NSDictionary *> *PVLinesWithAdlibLines(NSArray<NSDictionary *> *l
     return shown;
 }
 
-/// the bright copy of a moving line, seen as far as it has been sung.
+/// the bright copy of a moving line, seen as far as each voice has been sung.
 static UIView *PVSungFill(DateLyricsSungLine *sung) {
-    UIView *fill = [[UIView alloc] initWithFrame:sung.brightFrame];
-    CAGradientLayer *mask = [CAGradientLayer layer];
-    mask.startPoint = CGPointMake(0.0, 0.5);
-    mask.endPoint = CGPointMake(1.0, 0.5);
-    mask.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor];
-    mask.frame = fill.bounds;
-    fill.layer.mask = mask;
-    [sung addSubview:fill];
-    return fill;
+    UIView *fills = [[UIView alloc] initWithFrame:sung.bounds];
+    for (DateLyricsSungVoice *voice in sung.voices) {
+        UIView *fill = [[UIView alloc] initWithFrame:voice.brightFrame];
+        CAGradientLayer *mask = [CAGradientLayer layer];
+        mask.startPoint = CGPointMake(0.0, 0.5);
+        mask.endPoint = CGPointMake(1.0, 0.5);
+        mask.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor];
+        mask.frame = voice.lightFrame;
+        fill.layer.mask = mask;
+        [fills addSubview:fill];
+    }
+    [sung addSubview:fills];
+    return fills;
 }
 
-static void PVSing(DateLyricsSungLine *sung, UIView *fill, UIFont *font, UIColor *color, double t, BOOL moving) {
+static void PVSing(DateLyricsSungLine *sung, UIView *fills, UIFont *font, UIColor *color, double t, BOOL moving) {
     if (![sung.color isEqual:color]) {
         sung.color = color;
-        fill.backgroundColor = DateLyricsColorOver(color, YES);
+        for (UIView *fill in fills.subviews) fill.backgroundColor = DateLyricsColorOver(color, YES);
     }
-    CGFloat width = MAX(1.0, CGRectGetWidth(fill.bounds)), head = DateLyricsSungHeadAt(sung.units, sung.heads, t);
-    CGFloat edge = MIN(1.0, head / width), soft = MIN(edge, MAX(0.0, (head - DateLyricsSungFeather(font)) / width));
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    ((CAGradientLayer *)fill.layer.mask).locations = @[@0.0, @(soft), @(edge), @1.0];
+    [sung.voices enumerateObjectsUsingBlock:^(DateLyricsSungVoice *voice, NSUInteger i, __unused BOOL *stop) {
+        CGFloat width = MAX(1.0, CGRectGetWidth(voice.lightFrame)), head = DateLyricsSungHeadAt(voice.units, voice.heads, t);
+        CGFloat edge = MIN(1.0, head / width), soft = MIN(edge, MAX(0.0, (head - DateLyricsSungFeather(font)) / width));
+        ((CAGradientLayer *)fills.subviews[i].layer.mask).locations = @[@0.0, @(soft), @(edge), @1.0];
+    }];
     [CATransaction commit];
     [sung singAt:t moving:moving jump:NO];
 }
@@ -800,6 +806,7 @@ static void PVSing(DateLyricsSungLine *sung, UIView *fill, UIFont *font, UIColor
             @"end": _words[i][@"end"] ?: @0,
             @"sungBegin": _words[i][@"sungBegin"] ?: _words[i][@"begin"] ?: @0,
             @"sungEnd": _words[i][@"sungEnd"] ?: _words[i][@"end"] ?: @0,
+            @"bg": _words[i][@"bg"] ?: @NO,
         }];
     }
     return @{
@@ -817,14 +824,11 @@ static void PVSing(DateLyricsSungLine *sung, UIView *fill, UIFont *font, UIColor
 
 /// when a line makes way for the next one, by the clock its words are lit with. never when nothing moves.
 - (double)leaveOfLine:(NSInteger)index end:(double *)sungEnd {
-    double begin = [_shownLines[index][@"begin"] doubleValue], end = begin, before = -HUGE_VAL;
+    double begin = [_shownLines[index][@"begin"] doubleValue], end = begin;
     BOOL ahead = !DateLyricsSungKeepsStill(_text) &&
         self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight;
-    for (NSDictionary *word in _shownLines[index][@"words"]) {
-        if ([word[@"begin"] doubleValue] < before - 0.01) ahead = NO; // two voices at once keep the plain highlight
-        before = [word[@"end"] doubleValue];
-        end = MAX(end, before);
-    }
+    for (NSDictionary *word in _shownLines[index][@"words"]) end = MAX(end, [word[@"end"] doubleValue]);
+    if (!DateLyricsSungVoices(_shownLines[index][@"words"])) ahead = NO; // not sung in order
     *sungEnd = end;
     _ahead = ahead ? kDateLyricsSungHeadstart : 0.0;
     NSInteger next = index + 1;
@@ -1023,14 +1027,13 @@ static void PVSing(DateLyricsSungLine *sung, UIView *fill, UIFont *font, UIColor
 - (BOOL)singAtTime:(double)t color:(UIColor *)color {
     if (!_sung) {
         NSMutableArray *parts = [NSMutableArray array];
-        double before = -HUGE_VAL;
         for (NSDictionary *word in _model[@"words"]) {
             NSRange range = [word[@"range"] rangeValue];
-            if ([word[@"sungBegin"] doubleValue] < before - 0.01) return NO; // two voices at once
-            before = [word[@"sungEnd"] doubleValue];
-            [parts addObject:@{@"loc": @(range.location), @"len": @(range.length), @"begin": word[@"sungBegin"], @"end": word[@"sungEnd"]}];
+            [parts addObject:@{@"loc": @(range.location), @"len": @(range.length), @"begin": word[@"sungBegin"], @"end": word[@"sungEnd"], @"bg": word[@"bg"]}];
         }
-        NSArray *units = DateLyricsSungUnits(_model[@"text"], parts);
+        NSArray *voices = DateLyricsSungVoices(parts);
+        if (!voices) return NO;
+        NSArray *units = DateLyricsSungUnits(_model[@"text"], voices);
         NSInteger index = [_model[@"line"] integerValue];
         double end = 0.0, leave = [self leaveOfLine:index end:&end];
         units = DateLyricsSungUnitsLeaving(units, [_shownLines[index][@"begin"] doubleValue], end, leave);
@@ -1044,7 +1047,7 @@ static void PVSing(DateLyricsSungLine *sung, UIView *fill, UIFont *font, UIColor
     PVSing(_sung, _sungFill, _font, color, t, _stillFrames < 2);
     for (NSDictionary *unit in _sung.units) {
         double begin = [unit[@"begin"] doubleValue];
-        if (begin > t) { _nextChange = MIN(_nextChange, begin - kDateLyricsSungHeadstart); break; }
+        if (begin > t) _nextChange = MIN(_nextChange, begin - kDateLyricsSungHeadstart);
     }
     return YES;
 }
