@@ -99,6 +99,6 @@ gmake package
 ---
 
 <p align="center">
-  <a href="https://github.com/shalamand3r/DateLyrics/releases"><img src="https://img.shields.io/github/downloads/shalamand3r/DateLyrics/total?style=plastic&logo=github&label=Downloads&color=ff80bd"></a>
+  <a href="https://github.com/shalamand3r/DateLyrics/releases"><img src="https://img.shields.io/github/downloads/shalamand3r/DateLyrics/total?style=plastic&logo=github&label=Downloads&color=ff86c0"></a>
   <a href="https://ko-fi.com/shalamand3r"><img src="https://img.shields.io/badge/Support%20me-ff5e5b?style=plastic&logo=kofi&labelColor=555" alt="Support me on Ko-fi"></a>
 </p>

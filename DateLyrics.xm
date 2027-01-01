@@ -589,14 +589,17 @@ static BOOL DateLyricsIsLineSuitableForOptimizedResolver(DateLyricsTimedLine *li
     return YES;
 }
 
-// only a line that is sung in order can be lit by one moving edge.
+// only a voice that is sung in order can be lit by a moving edge.
 static NSArray<NSDictionary *> *DateLyricsSungUnitsForLine(DateLyricsTimedLine *line) {
-    if (!DateLyricsIsLineSuitableForOptimizedResolver(line)) return nil;
+    if (!DateLyricsIsLineSuitableForOptimizedResolver(line) && !line.characterRangesValid) return nil;
     if (!line.amlSungUnits) {
         NSMutableArray *parts = [NSMutableArray array];
-        for (DateLyricsTimedWord *word in line.words)
-            [parts addObject:@{@"loc": @(word.characterRange.location), @"len": @(word.characterRange.length), @"begin": @(word.begin), @"end": @(word.end)}];
-        line.amlSungUnits = DateLyricsSungUnits(line.text, parts) ?: @[];
+        for (DateLyricsTimedWord *word in line.words) {
+            if (word.characterRange.location == NSNotFound) { parts = nil; break; }
+            [parts addObject:@{@"loc": @(word.characterRange.location), @"len": @(word.characterRange.length), @"begin": @(word.begin), @"end": @(word.end), @"bg": @(word.isBackground)}];
+        }
+        NSArray *voices = DateLyricsSungVoices(parts);
+        line.amlSungUnits = (voices ? DateLyricsSungUnits(line.text, voices) : nil) ?: @[];
     }
     return line.amlSungUnits.count ? line.amlSungUnits : nil;
 }
@@ -793,6 +796,10 @@ static NSDictionary *DateLyricsResolveWordPayloadFullScan(DateLyricsTimedLine *l
         mutableWordPayload[@"progressSegments"] = [progressSegments copy];
         mutableWordPayload[@"completedRanges"] = [completedRanges copy];
         mutableWordPayload[@"units"] = DateLyricsSungUnitsForLine(line);
+        if (!DateLyricsIsLineSuitableForOptimizedResolver(line)) {
+            mutableWordPayload[@"sweeps"] = DateLyricsSungSweeps(mutableWordPayload[@"units"], elapsedTime);
+            mutableWordPayload[@"sweep"] = [mutableWordPayload[@"sweeps"] firstObject];
+        }
         mutableWordPayload[@"progressActive"] = @(progressSegments.count > 0);
         DateLyricsSetRangeFields(mutableWordPayload, @"focus", focusForegroundRange);
         DateLyricsSetRangeFields(mutableWordPayload, @"focusBg", focusBackgroundRange);
@@ -1035,18 +1042,18 @@ static NSDictionary *DateLyricsResolvePayload(DateLyricsScore *score, NSTimeInte
             if (!gDateLyricsAlwaysOnDisplay && DateLyricsLineHasWordTiming(line)) {
                 BOOL isLineFinished = YES;
 
+                double lead = isPreview ? 0.0 : DateLyricsSungLead(line);
                 if (!isPreview && DateLyricsIsLineSuitableForOptimizedResolver(line)) {
                     gDateLyricsWordResolverState = DateLyricsResolverStateFor(gDateLyricsWordResolverState, line, score.trackId);
-                    double lead = DateLyricsSungLead(line);
                     wordPayload = DateLyricsResolveWordPayloadFastPath(gDateLyricsWordResolverState, wordTime + lead, &nextWordStart, &isLineFinished);
-                    if (nextWordStart >= 0.0) nextWordStart -= lead;
-                    if (lead > 0.0 && wordPayload) {
-                        NSMutableDictionary *ahead = [wordPayload mutableCopy];
-                        ahead[@"lead"] = @(lead);
-                        wordPayload = [ahead copy];
-                    }
                 } else {
-                    wordPayload = DateLyricsResolveWordPayloadFullScan(line, elapsedTime, &nextWordStart, &isLineFinished);
+                    wordPayload = DateLyricsResolveWordPayloadFullScan(line, lead > 0.0 ? wordTime + lead : elapsedTime, &nextWordStart, &isLineFinished);
+                }
+                if (nextWordStart >= 0.0) nextWordStart -= lead;
+                if (lead > 0.0 && wordPayload) {
+                    NSMutableDictionary *ahead = [wordPayload mutableCopy];
+                    ahead[@"lead"] = @(lead);
+                    wordPayload = [ahead copy];
                 }
 
                 if (wordPayload) {
@@ -1723,7 +1730,7 @@ static void DateLyricsScheduleTicker(void) {
                 for (NSString *k in @[@"loc",@"len",@"bgLoc",@"bgLen",@"focusLoc",@"focusLen",
                                       @"focusBgLoc",@"focusBgLen",@"completedLoc",@"completedLen",
                                       @"progressLoc",@"progressLen",@"progressBegin",@"progressEnd",
-                                      @"progressSegments",@"completedRanges",@"sweep",@"units"]) {
+                                      @"progressSegments",@"completedRanges",@"sweep",@"sweeps",@"units"]) {
                     [held removeObjectForKey:k];
                 }
                 held[@"progressActive"] = @NO;
@@ -1806,6 +1813,7 @@ static void DateLyricsScheduleTicker(void) {
                     [earlyPayload removeObjectForKey:@"progressSegments"];
                     [earlyPayload removeObjectForKey:@"completedRanges"];
                     [earlyPayload removeObjectForKey:@"sweep"];
+                    [earlyPayload removeObjectForKey:@"sweeps"];
                     [earlyPayload removeObjectForKey:@"units"];
                     earlyPayload[@"progressActive"] = @NO;
                     earlyPayload[@"started"] = @NO;
@@ -2684,6 +2692,10 @@ static NSDictionary *DateLyricsSplitPayloadForLabel(NSDictionary *payload, UILab
         mapped[@"len"] = @(intersection.length);
         splitPayload[@"sweep"] = intersection.length > 0 ? mapped : nil;
         splitPayload[@"units"] = DateLyricsSungUnitsInRange(payload[@"units"], targetRange);
+        if (payload[@"sweeps"]) {
+            splitPayload[@"sweeps"] = DateLyricsSungSweepsInUnits(payload[@"sweeps"], splitPayload[@"units"]);
+            splitPayload[@"sweep"] = [splitPayload[@"sweeps"] firstObject];
+        }
     }
 
     NSArray *progressSegments = payload[@"progressSegments"];
@@ -3288,7 +3300,7 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
     }
 
     NSDictionary *sweep = payload[@"sweep"];
-    NSArray *segments = sweep ? @[sweep] : payload[@"progressSegments"];
+    NSArray *segments = payload[@"sweeps"] ?: sweep ? @[sweep] : payload[@"progressSegments"];
     if (![segments isKindOfClass:NSArray.class] || segments.count == 0) {
         NSNumber *loc = payload[@"progressLoc"], *len = payload[@"progressLen"];
         if (loc && len && [payload[@"progressActive"] boolValue]) {
@@ -3361,7 +3373,6 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
         if (renderTargetLabel == ownerLabel) ownerLabel.clipsToBounds = NO;
     }
     UIView *overlayHome = sung ?: renderTargetLabel;
-    CGRect overlayFrame = sung ? sung.brightFrame : renderTargetLabel.bounds;
 
     // mark all slots unused
     for (DateLyricsProgressOverlaySlot *slot in pool) {
@@ -3425,11 +3436,15 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
 
         UILabel *overlay = slot.overlayLabel;
         CAGradientLayer *mask = slot.maskLayer;
+        DateLyricsSungVoice *voice = sung.voices.firstObject;
+        for (DateLyricsSungVoice *other in sung.voices) if ([other.lane isEqual:lane]) voice = other;
+        CGRect overlayFrame = voice ? voice.brightFrame : renderTargetLabel.bounds;
 
         if (!CGRectEqualToRect(overlay.frame, overlayFrame)) overlay.frame = overlayFrame;
         // a swept line is bright from end to end and drawn once; only its mask moves. lines
         // with overlapping voices show just the active word and are redrawn for each.
         NSRange lit = sweep ? NSMakeRange(0, text.length) : range;
+        if (segment[@"voiceLoc"]) lit = NSIntersectionRange(lit, NSMakeRange([segment[@"voiceLoc"] unsignedIntegerValue], [segment[@"voiceLen"] unsignedIntegerValue]));
         if (sung) {
             if (![slot.litColor isEqual:textColor]) overlay.backgroundColor = DateLyricsColorOver(textColor, YES);
             slot.litColor = textColor;
@@ -3462,14 +3477,14 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
         CGFloat span = MIN(MAX(CGRectGetWidth(glyphRect) / width, 0.0), 1.0 - start);
         NSTimeInterval begin = [segment[@"begin"] doubleValue];
         NSTimeInterval end = [segment[@"end"] doubleValue];
-        NSUInteger syllable = sung ? DateLyricsSungIndex(sung.units, begin) : NSNotFound;
+        NSUInteger syllable = voice ? DateLyricsSungIndex(voice.units, begin) : NSNotFound;
         double fraction = end > begin ? MIN(MAX((elapsed - begin) / (end - begin), 0.0), 1.0) : 1.0;
         CGFloat feather = MIN(8.0 / width, MAX(1.0 / width, span * 0.5));
         CGFloat revealTravel = span + feather;
         if (syllable != NSNotFound) {
             // from where the light waited to where this syllable takes it.
-            start = sung.heads[syllable].doubleValue / width;
-            revealTravel = sung.heads[syllable + 1].doubleValue / width - start;
+            start = voice.heads[syllable].doubleValue / width;
+            revealTravel = voice.heads[syllable + 1].doubleValue / width - start;
             feather = DateLyricsSungFeather(font) / width;
         }
         CGFloat edge = MIN(1.0, start + revealTravel * fraction);
@@ -3498,7 +3513,8 @@ static void DateLyricsUpdateProgressOverlay(_UIAnimatingLabel *ownerLabel, UILab
             finalEdge = [to[2] doubleValue];
         }
 
-        if (!CGRectEqualToRect(mask.frame, overlay.bounds)) mask.frame = overlay.bounds;
+        CGRect maskFrame = voice ? voice.lightFrame : overlay.bounds;
+        if (!CGRectEqualToRect(mask.frame, maskFrame)) mask.frame = maskFrame;
 
         if (overlay.superview != overlayHome) {
             [overlayHome addSubview:overlay];
@@ -3771,7 +3787,7 @@ static CGFloat DateLyricsWakeTrackFillEdge(UILabel *target, NSDictionary *payloa
     CGFloat edge = 0;
     elapsed += [payload[@"lead"] doubleValue];
     NSArray *units = payload[@"units"];
-    if (units.count && [payload[@"text"] isEqual:text]) {
+    if (units.count && !units.firstObject[@"voice"] && [payload[@"text"] isEqual:text]) {
         if (DateLyricsSungIndex(units, elapsed) == NSNotFound) return 0;
         NSArray *heads = DateLyricsSungHeads(units, target.font, ^CGRect(NSRange r) { return DateLyricsProgressGlyphRect(text, target.font, r, target); });
         if (heads) return MIN(1.0, MAX(0.0, DateLyricsSungHeadAt(units, heads, elapsed) / width));
@@ -3851,6 +3867,10 @@ static NSDictionary *DateLyricsWakeFillPayload(UILabel *target, double elapsed) 
         mapped[key] = ranges;
     }
     mapped[@"units"] = DateLyricsSungUnitsInRange(payload[@"units"], visible);
+    if (payload[@"sweeps"]) {
+        mapped[@"sweeps"] = DateLyricsSungSweepsInUnits(payload[@"sweeps"], mapped[@"units"]);
+        mapped[@"sweep"] = [mapped[@"sweeps"] firstObject];
+    }
     return mapped;
 }
 
@@ -4112,6 +4132,18 @@ static NSDictionary *DateLyricsCaptureLaneStart(_UIAnimatingLabel *owner, UILabe
     return @{@"edge": @(MIN(1.0, MAX(0.0, edge))), @"soft": @(MIN(edge, MAX(0.0, soft))), @"velocity": @(velocity)};
 }
 
+// where the light of each voice is. one that has not begun has none.
+static NSDictionary *DateLyricsCaptureVoiceStarts(_UIAnimatingLabel *owner) {
+    NSMutableDictionary *starts = [NSMutableDictionary dictionary];
+    for (DateLyricsProgressOverlaySlot *slot in objc_getAssociatedObject(owner, kDateLyricsProgressSlotPoolKey)) {
+        if (!slot.inUse || !slot.sungLine || slot.overlayLabel.hidden) continue;
+        CGFloat velocity = 0;
+        NSArray *locations = DateLyricsCaptureFillMotion(slot.maskLayer, @"DateLyricsProgressFill", &velocity);
+        if (locations.count == 4) starts[slot.lane] = @{@"edge": locations[2], @"soft": locations[1], @"velocity": @(velocity)};
+    }
+    return starts;
+}
+
 // resolve each stream independently; an ad-lib further along the glyph run
 // must never pull the foreground's edge forward (or the reverse).
 static CGFloat DateLyricsPredictedLaneEdge(UILabel *target, NSString *lane, double elapsed, double duration) {
@@ -4200,6 +4232,7 @@ static void DateLyricsCaptureFillHandoff(DateLyricsDisplayMorph *morph, _UIAnima
     if (CGRectGetWidth(sourceText.bounds) < 1.0) return;
     morph.laneStarts = @{@"foreground": DateLyricsCaptureLaneStart(label, sourceText, @"foreground"),
                          @"background": DateLyricsCaptureLaneStart(label, sourceText, @"background")};
+    if (DateLyricsSungLineForLabel(label).voices.count > 1) morph.laneStarts = DateLyricsCaptureVoiceStarts(label);
     UIView *container = [[UIView alloc] initWithFrame:label.frame]; container.clipsToBounds = YES;
     // uiview.frame includes the live marquee transform. copy untransformed
     // geometry so the captured translation is applied exactly once.
@@ -4408,38 +4441,45 @@ static BOOL DateLyricsMoveSungLine(DateLyricsDisplayMorph *morph, _UIAnimatingLa
     for (UIView *part in sung.subviews) [part removeFromSuperview];
     UIColor *color = DateLyricsBaseTextColorForLabel(owner);
     sung.color = color;
-    UIView *bright = [[UIView alloc] initWithFrame:sung.brightFrame];
-    bright.backgroundColor = DateLyricsColorOver(color, YES);
-    [sung addSubview:bright];
-
-    CGFloat feather = DateLyricsSungFeather(letters.font), all = [sung.heads.lastObject doubleValue];
-    CGFloat from = enteringAOD ? DateLyricsSungHeadAt(sung.units, sung.heads, t) : all, velocity = 0.0;
-    NSDictionary *captured = morph.laneStarts[@"foreground"];
-    CGFloat edge = [captured[@"edge"] doubleValue], soft = [captured[@"soft"] doubleValue];
-    if (edge > soft || soft > 0.9999) { // at the end of the label only the soft side still tells how far it is
-        from = MIN(all, edge > 0.9999 ? soft * width + feather : edge * width);
-        velocity = [captured[@"velocity"] doubleValue] * width;
-    }
+    CGFloat feather = DateLyricsSungFeather(letters.font);
     double later = t + rate * duration;
-    CGFloat to = enteringAOD ? all : DateLyricsSungHeadAt(sung.units, sung.heads, later);
-    CGFloat toVelocity = enteringAOD ? 0.0 : (DateLyricsSungHeadAt(sung.units, sung.heads, later + 0.01 * rate) - to) / 0.01;
-    if (enteringAOD) velocity = MIN(velocity, 3.0 * (to - from) / duration); // never past the end and back
-    CGFloat (^light)(double) = ^CGFloat(double part) { return DateLyricsHandoffCurve(from, to, velocity, toVelocity, duration, part); };
-    CAGradientLayer *mask = [CAGradientLayer layer];
-    mask.frame = bright.bounds;
-    mask.startPoint = CGPointMake(0.0, 0.5); mask.endPoint = CGPointMake(1.0, 0.5);
-    mask.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor];
-    NSMutableArray *values = [NSMutableArray array];
-    for (NSUInteger i = 0; i <= 60; i++) [values addObject:DateLyricsSweepLocations(light(i / 60.0) / width, feather / width, 0.0, 1.0)];
-    mask.locations = values.lastObject;
-    bright.layer.mask = mask;
-    CAKeyframeAnimation *fill = [CAKeyframeAnimation animationWithKeyPath:@"locations"];
-    fill.values = values; fill.duration = duration; fill.calculationMode = kCAAnimationLinear;
-    fill.beginTime = [mask convertTime:start fromLayer:nil];
-    fill.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
-    [mask addAnimation:fill forKey:@"DateLyricsMarqueeFinishFill"];
-    morph.laneMasks = @{@"foreground": mask}; morph.fillMask = mask;
-    [sung turnStill:enteringAOD at:t rate:rate start:start takes:duration light:light];
+    NSMutableArray<CGFloat (^)(double)> *lights = [NSMutableArray array];
+    NSMutableDictionary *masks = [NSMutableDictionary dictionary];
+    for (DateLyricsSungVoice *voice in sung.voices) {
+        UIView *bright = [[UIView alloc] initWithFrame:voice.brightFrame];
+        bright.backgroundColor = DateLyricsColorOver(color, YES);
+        [sung addSubview:bright];
+        CGFloat all = voice.heads.lastObject.doubleValue;
+        CGFloat from = enteringAOD ? DateLyricsSungHeadAt(voice.units, voice.heads, t) : all, velocity = 0.0;
+        NSDictionary *captured = morph.laneStarts[voice.lane];
+        CGFloat edge = [captured[@"edge"] doubleValue], soft = [captured[@"soft"] doubleValue];
+        if (edge > soft || soft > 0.9999) { // at the end of the label only the soft side still tells how far it is
+            from = MIN(all, edge > 0.9999 ? soft * width + feather : edge * width);
+            velocity = [captured[@"velocity"] doubleValue] * width;
+        }
+        CGFloat to = enteringAOD ? all : DateLyricsSungHeadAt(voice.units, voice.heads, later);
+        CGFloat toVelocity = enteringAOD ? 0.0 : (DateLyricsSungHeadAt(voice.units, voice.heads, later + 0.01 * rate) - to) / 0.01;
+        if (enteringAOD) velocity = MIN(velocity, 3.0 * (to - from) / duration); // never past the end and back
+        CGFloat (^light)(double) = ^CGFloat(double part) { return DateLyricsHandoffCurve(from, to, velocity, toVelocity, duration, part); };
+        [lights addObject:light];
+        CAGradientLayer *mask = [CAGradientLayer layer];
+        mask.frame = voice.lightFrame;
+        mask.startPoint = CGPointMake(0.0, 0.5); mask.endPoint = CGPointMake(1.0, 0.5);
+        mask.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor];
+        NSMutableArray *values = [NSMutableArray array];
+        for (NSUInteger i = 0; i <= 60; i++) [values addObject:DateLyricsSweepLocations(light(i / 60.0) / width, feather / width, 0.0, 1.0)];
+        mask.locations = values.lastObject;
+        bright.layer.mask = mask;
+        CAKeyframeAnimation *fill = [CAKeyframeAnimation animationWithKeyPath:@"locations"];
+        fill.values = values; fill.duration = duration; fill.calculationMode = kCAAnimationLinear;
+        fill.beginTime = [mask convertTime:start fromLayer:nil];
+        fill.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+        [mask addAnimation:fill forKey:@"DateLyricsMarqueeFinishFill"];
+        masks[voice.lane] = mask;
+        if (!morph.fillMask || voice == sung.voices.firstObject) morph.fillMask = mask;
+    }
+    morph.laneMasks = masks;
+    [sung turnStill:enteringAOD at:t rate:rate start:start takes:duration light:^CGFloat(NSUInteger voice, double part) { return lights[voice](part); }];
     return YES;
 }
 

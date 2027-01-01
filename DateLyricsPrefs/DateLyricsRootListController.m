@@ -133,7 +133,7 @@ static NSArray<NSString *> *DateLyricsChoiceTitles(NSString *key) {
 }
 
 static UIColor *DateLyricsPink(void) {
-	return [UIColor colorWithRed:255/255.0 green:127/255.0 blue:189/255.0 alpha:1.0];
+	return [UIColor colorWithRed:255/255.0 green:134/255.0 blue:192/255.0 alpha:1.0];
 }
 
 /// an icon in the same square on every row, so that the titles line up. its image view tints it.
